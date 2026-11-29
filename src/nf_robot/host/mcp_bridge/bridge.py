@@ -27,6 +27,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from pydantic import BaseModel, Field
+from scipy.spatial.transform import Rotation
 
 from nf_robot.generated.nf import control
 from nf_robot.host.maneuver import Maneuver
@@ -40,6 +41,9 @@ MANEUVER_README_PATH = Path(__file__).parent.parent / 'maneuvers' / 'README.md'
 CAMERAS = ('gripper', 'anchor0', 'anchor1', 'anchor2', 'anchor3', 'ortho')
 MAX_WAIT_S = 120.0
 MAX_DRIVE_S = 5.0
+# Frames nudge and drive take a vector in. In a camera frame +x is right in that camera's
+# image and +y is up in it, both laid flat on the floor, and z is always room up.
+MOVE_FRAMES = ('room', 'gripper', 'anchor0', 'anchor1', 'anchor2', 'anchor3')
 # how long run_command and run_verb wait on a handler before leaving it running in the
 # background; motion handlers return at once anyway, since they only start the motion task
 HANDLER_WAIT_S = 10.0
@@ -373,6 +377,35 @@ class McpBridge(Maneuver):
             return 'done'
         return f'still running after {HANDLER_WAIT_S:.0f} s; it carries on in the background'
 
+    def move_to_room(self, vec, frame):
+        """A move given in one of MOVE_FRAMES, in the room frame. Read once, at the start of
+        the move: a drive in the gripper frame does not follow the wrist as it turns."""
+        vec = np.asarray(vec, dtype=float)
+        if frame == 'room':
+            return vec
+        if frame == 'gripper':
+            if not self.ob.gripper_connected():
+                raise RuntimeError('the gripper is not connected')
+            # optical frame: x right, y down, z along the axis
+            right, up = self.ob.gripper_camera_to_room([1, 0, 0]), self.ob.gripper_camera_to_room([0, -1, 0])
+        elif frame in MOVE_FRAMES:
+            pose = self.ob.anchor_camera_pose(int(frame[6:]))
+            if pose is None:
+                raise RuntimeError(f'{frame} is not connected')
+            axes = Rotation.from_rotvec(pose[0]).as_matrix()
+            # an anchor camera looks down at the floor, so up in its image is along its axis
+            right, up = axes[:, 0], axes[:, 2]
+        else:
+            raise ValueError(f'frame must be one of {", ".join(MOVE_FRAMES)}')
+
+        def flat(v):
+            v = np.array([v[0], v[1], 0.0])
+            n = np.linalg.norm(v)
+            if n < 1e-6:
+                raise RuntimeError(f'{frame} camera is pointing straight along that axis')
+            return v / n
+        return vec[0] * flat(right) + vec[1] * flat(up) + np.array([0.0, 0.0, vec[2]])
+
     async def start_motion(self, coro):
         """Start coro as the motion task, owned by the bridge, and say what happened."""
         self._wait_from = self._seq
@@ -681,10 +714,12 @@ class McpBridge(Maneuver):
             return await bridge.start_motion(move_to())
 
         @tool
-        async def nudge(dx: float, dy: float, dz: float) -> dict:
-            """A small eased move of the gantry by (dx, dy, dz) metres, then stop. Starts a
-            motion task and returns at once."""
-            delta = np.array([dx, dy, dz], dtype=float)
+        async def nudge(dx: float, dy: float, dz: float, frame: str = 'room') -> dict:
+            """A small eased move of the gantry by (dx, dy, dz) metres, then stop. frame is
+            room (the default), gripper, or anchor0-anchor3. In a camera frame +dx is right
+            in that camera's image and +dy is up in it, both along the floor; dz is always
+            room up. Starts a motion task and returns at once."""
+            delta = bridge.move_to_room([dx, dy, dz], frame)
             if np.linalg.norm(delta) > 0.5:
                 raise ValueError('a nudge is at most 0.5 m; use move_to for longer moves')
 
@@ -693,11 +728,13 @@ class McpBridge(Maneuver):
             return await bridge.start_motion(nudge())
 
         @tool
-        async def drive(vx: float, vy: float, vz: float, seconds: float = 1.0) -> dict:
-            """Hold a gantry velocity (m/s, room frame, z up) for at most 5 seconds, then stop.
-            Bounded because a model's turn takes seconds; for steering by what a camera sees,
-            write a maneuver instead. Starts a motion task and returns at once."""
-            velocity = np.array([vx, vy, vz], dtype=float)
+        async def drive(vx: float, vy: float, vz: float, seconds: float = 1.0,
+                        frame: str = 'room') -> dict:
+            """Hold a gantry velocity (m/s, z up) for at most 5 seconds, then stop. frame is
+            as for nudge: room (the default), gripper, or anchor0-anchor3, read once at the
+            start. Bounded because a model's turn takes seconds; for steering by what a
+            camera sees, write a maneuver instead. Starts a motion task and returns at once."""
+            velocity = bridge.move_to_room([vx, vy, vz], frame)
             limit = ob.speed_limit()
             if np.linalg.norm(velocity) > limit:
                 velocity *= limit / np.linalg.norm(velocity)
