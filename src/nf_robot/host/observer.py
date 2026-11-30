@@ -247,6 +247,38 @@ def _robust_spread(points):
     return float(np.median(np.linalg.norm(P - np.median(P, axis=0), axis=1)))
 
 
+# A run of camera-frame sightings of one tag counts as stable only when every sighting sits
+# within these limits of the run's center. Pose noise grows with range, so the position limit
+# is a fraction of the tag's distance from the camera, with a floor for close tags. Stationary
+# cards 4-5 m out have strayed up to 13 mm and 1.2 deg; a slowly waved card 42-64 mm and 1.8-4 deg.
+STABLE_RUN_MAX_POS_DEV_FRACTION = 0.004
+STABLE_RUN_MIN_POS_LIMIT_M = 0.010
+STABLE_RUN_MAX_ROT_DEV_DEG = 2.0
+# fewer sightings than this cannot show that a tag held still
+STABLE_RUN_MIN_POSES = 6
+
+
+def _pose_run_instability(poses, min_poses=STABLE_RUN_MIN_POSES):
+    """None when this run of camera-frame (rotation vector, translation) poses held still,
+    otherwise a short reason it did not, for the log."""
+    if len(poses) < min_poses:
+        return f'only {len(poses)} sightings, need {min_poses}'
+    poses = np.asarray(poses, dtype=float)
+    positions = poses[:, 1]
+    center = np.median(positions, axis=0)
+    pos_dev = float(np.linalg.norm(positions - center, axis=1).max())
+    pos_limit = max(STABLE_RUN_MIN_POS_LIMIT_M,
+                    STABLE_RUN_MAX_POS_DEV_FRACTION * float(np.linalg.norm(center)))
+    rotations = Rotation.from_rotvec(poses[:, 0])
+    rot_dev = float(np.degrees((rotations.mean().inv() * rotations).magnitude().max()))
+    reasons = []
+    if pos_dev > pos_limit:
+        reasons.append(f'position strays {pos_dev * 1000:.0f} mm (limit {pos_limit * 1000:.0f})')
+    if rot_dev > STABLE_RUN_MAX_ROT_DEV_DEG:
+        reasons.append(f'rotation strays {rot_dev:.1f} deg (limit {STABLE_RUN_MAX_ROT_DEV_DEG:.1f})')
+    return '; '.join(reasons) or None
+
+
 def _widest_gap(points):
     """The largest distance between any two of these positions."""
     P = np.asarray(points, dtype=float)
@@ -2723,24 +2755,106 @@ class AsyncObserver:
                 return None
             await asyncio.sleep(0.05)
 
-    async def snapshot_tag_observations_still(self, min_dets=6, max_spread_m=0.04, timeout_s=12.0):
-        """snapshot_tag_observations with the gantry sightings taken from a window in which the
-        gantry was standing still.
+    async def await_stable_gantry_batches(self, min_dets=STABLE_RUN_MIN_POSES, timeout_s=12.0,
+                                          grace_s=1.0):
+        """Wait for a window of fresh gantry sightings that passes _pose_run_instability, judged
+        one anchor camera at a time.
 
-        The gantry batch is the only one the consistency residual can be badly wrong about: the
-        cards do not move, but the gantry buffer keeps filling while the machine flies around, and
-        a batch spanning a move scatters far enough to dominate the whole cost function.
+        A window closes once every camera that saw the gantry in it has min_dets sightings, or
+        grace_s after the first one did. Cameras are judged separately because a camera can be
+        steadily bad on its own (a tag at the frame edge, a far tag that pose-flips) while the
+        other sees a gantry that is holding still. Keeping only the stable batches drops that
+        camera without waiting out the timeout on it.
 
-        Stops the spools, then waits out the settle on the sightings themselves. Falls back to the
-        unfiltered buffer on timeout, since a noisy estimate beats none."""
+        Returns {anchor_num: poses} for the stable batches. Returns {} if no camera saw the
+        gantry at all, and None if it was seen but no window held still within timeout_s.
+        """
+        deadline = time.time() + timeout_s
+        # capture times come from the bot's clock; see await_still_gantry_window
+        window_start = time.time() + VIDEO_LATENCY_S
+        first_full = None
+        ever_seen = False
+        while True:
+            batches = {
+                client.anchor_num: [pose for ts, pose in list(client.raw_gant_poses) if ts >= window_start]
+                for client in self.anchors.values()
+            }
+            seen = {num: b for num, b in batches.items() if b}
+            ever_seen = ever_seen or bool(seen)
+            full = {num: b for num, b in seen.items() if len(b) >= min_dets}
+            if full and first_full is None:
+                first_full = time.time()
+            if full and (len(full) == len(seen) or time.time() - first_full >= grace_s):
+                stable = {}
+                for num, batch in seen.items():
+                    why = _pose_run_instability(batch, min_dets)
+                    if why is None:
+                        stable[num] = batch
+                    else:
+                        logger.info(f'Gantry sightings from anchor {num} not stable: {why}')
+                if stable:
+                    logger.info(f'Stable gantry sightings for the tag snapshot from anchors '
+                                f'{sorted(stable)} ({ {n: len(b) for n, b in stable.items()} })')
+                    return stable
+                window_start = time.time() + VIDEO_LATENCY_S
+                first_full = None
+            if time.time() >= deadline:
+                return None if ever_seen else {}
+            await asyncio.sleep(0.05)
+
+    def _require_all_anchors_connected(self):
+        """Raise, with a popup, if an anchor has dropped off since calibration started.
+
+        Everything the first pass reads is keyed by anchor number, and a disconnect removes
+        that anchor from self.anchors, so without this the run carries on with one camera's
+        data and fails later on an unrelated KeyError."""
+        missing = [num for num in range(N_ANCHORS) if num not in self.anchors]
+        if missing:
+            self.slow_stop_all_spools()
+            self.send_ui(pop_message=telemetry.Popup(
+                message=f"Calibration stopped: anchor {', '.join(map(str, missing))} disconnected."))
+            raise RuntimeError(f'Anchor {missing} disconnected during calibration')
+
+    async def snapshot_tag_observations_still(self, min_dets=STABLE_RUN_MIN_POSES, timeout_s=12.0):
+        """snapshot_tag_observations for the first calibration pass, keeping only stable runs.
+
+        The first pass reads every marker's run of sightings as repeated looks at one static
+        point, so a run that wandered (a gantry that swung, a card that jumped between two
+        places, a pose that flipped) skews the whole fit. An unstable card run is dropped from
+        that camera's list.
+
+        The origin card is required, so an unstable origin run raises. Gantry sightings come
+        only from a fresh window that held still; the spools are stopped first. If no camera
+        saw the gantry at all, the gantry lists are left empty for wait_for_gantry_marker to
+        handle. If it was seen but never held still, this raises.
+        """
         self.slow_stop_all_spools()
-        window_start = await self.await_still_gantry_window(
-            min_dets=min_dets, max_spread_m=max_spread_m, timeout_s=timeout_s,
-            what='tag observation snapshot')
-        if window_start is None:
-            logger.warning('Falling back to the unfiltered gantry buffer.')
-            return self.snapshot_tag_observations()
-        return self.snapshot_tag_observations(gantry_since=window_start)
+        gantry = await self.await_stable_gantry_batches(min_dets=min_dets, timeout_s=timeout_s)
+        if gantry is None:
+            self.send_ui(pop_message=telemetry.Popup(
+                message="Calibration stopped: the anchor cameras never saw the gripper's marker "
+                        "tag hold still. Make sure the gripper is hanging still and its tag is "
+                        "clearly in view of an anchor camera."))
+            raise RuntimeError(f'No stable window of gantry sightings within {timeout_s:.0f}s')
+
+        self._require_all_anchors_connected()
+        raw_obs = self.snapshot_tag_observations()
+        raw_obs['gantry'] = [gantry.get(num, []) for num in range(N_ANCHORS)]
+        for num in range(N_ANCHORS):
+            why = _pose_run_instability(raw_obs['origin'][num], min_dets)
+            if why is not None:
+                self.send_ui(pop_message=telemetry.Popup(
+                    message="Calibration stopped: the origin card's position kept changing "
+                            f"in anchor {num}'s camera. Make sure it lies flat and nothing "
+                            "is moving or covering it."))
+                raise RuntimeError(f'Origin card sightings from anchor {num} not stable: {why}')
+            for marker in CAL_ASSIST_MARKERS:
+                run = raw_obs[marker][num]
+                # an unseen card is fine; only a run that wandered is dropped
+                if run and (why := _pose_run_instability(run, min_dets)) is not None:
+                    logger.warning(f'Dropping {marker} sightings from anchor {num}, not stable: {why}')
+                    raw_obs[marker][num] = []
+        return raw_obs
 
     def _fresh_gantry_sighting_counts(self, since):
         """Number of gantry marker sightings each anchor camera has captured since `since`."""
@@ -4237,21 +4351,66 @@ class AsyncObserver:
             ORIGIN_VISIBILITY_TIMEOUT_S = 30.0 # give up if some anchor camera never sees the origin card
             detecting_start = time.time()
             seeing = None
+            # Per anchor, the cards that must show a full, stable run of sightings before the
+            # snapshot is taken. Starts as the origin alone. A cal_assist card joins the moment
+            # that camera sees it, because every card seen improves the first pass. Each buffer
+            # keeps only the latest sightings, so waiting on an unstable run judges a fresh one
+            # as the old sightings roll out.
+            waiting_on = {num: {'origin'} for num in self.anchors}
+            pending = {}  # (anchor num, card) -> why that card is not ready yet
+            # cleared so only sightings from this run count, and a card seen some time ago
+            # but not now does not hold calibration up
             for client in self.anchors.values():
-                client.origin_poses['origin'].clear()
+                for marker in CAL_MARKERS:
+                    client.origin_poses[marker].clear()
             while True:
+                # num_o_dets only counts connected anchors, so a dropped one would otherwise
+                # let the other camera's detections alone satisfy the wait
+                self._require_all_anchors_connected()
                 num_o_dets = [len(client.origin_poses['origin']) for client in self.anchors.values()]
                 # only anchor nums which see the origin card
                 now_seeing = [anum for anum, count in enumerate(num_o_dets) if count > 0]
                 if now_seeing != seeing:
                     seeing = now_seeing
                     self.send_ui(visibility_states=telemetry.VisibilityStates(anchors_seeing_origin_card=seeing))
-                if num_o_dets and min(num_o_dets) >= max_origin_detections:
+
+                now_pending = {}
+                for client in self.anchors.values():
+                    cards = waiting_on[client.anchor_num]
+                    cards.update(m for m in CAL_ASSIST_MARKERS if client.origin_poses[m])
+                    for card in sorted(cards):
+                        why = _pose_run_instability(list(client.origin_poses[card]),
+                                                    min_poses=max_origin_detections)
+                        if why is not None:
+                            now_pending[(client.anchor_num, card)] = why
+                if not now_pending:
                     break
-                logger.debug(f'Waiting for enough origin card detections from every anchor camera {num_o_dets}')
+                if now_pending.keys() != pending.keys():
+                    logger.info(f'Waiting for stable card sightings: {now_pending}')
+                    self.send_ui(operation_progress=telemetry.OperationProgress(
+                        percent_complete=0.0,
+                        name="Calibration",
+                        current_action="Waiting for cards to hold still: " + ', '.join(
+                            f'{card} (anchor {num})' for num, card in sorted(now_pending)),
+                    ))
+                pending = now_pending
 
                 if time.time() - detecting_start >= ORIGIN_VISIBILITY_TIMEOUT_S:
+                    origin_pending = sorted(num for num, card in pending if card == 'origin')
+                    if not origin_pending:
+                        # cal_assist cards are optional: the snapshot drops the runs that are
+                        # still unstable rather than holding calibration up for them
+                        logger.warning(f'Proceeding without the cards that never held still: {pending}')
+                        break
                     self.slow_stop_all_spools()
+                    if all(len(self.anchors[num].origin_poses['origin']) >= max_origin_detections
+                           for num in origin_pending):
+                        self.send_ui(pop_message=telemetry.Popup(
+                            message="The origin card's position kept changing in the view of "
+                                    f"anchor camera {', '.join(map(str, origin_pending))}. "
+                                    "Make sure it lies flat and nothing is moving or covering it."
+                        ))
+                        raise RuntimeError(f'Origin card sightings never held still: {pending}')
                     self.send_ui(pop_message=telemetry.Popup(
                         message="The origin card must be placed at a location visible to both cameras. "
                                 "If there is no overlap in the camera's views of the room. "
