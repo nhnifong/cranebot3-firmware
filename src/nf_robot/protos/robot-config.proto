@@ -220,6 +220,10 @@ message StringmanPilotConfig {
   // the component's own config variable name. Values are kept as the text that was
   // entered and sent as a number when they parse as one.
   map<string, string> component_vars = 27;
+
+  // Keep out and keep in zones the gantry and gripper must respect. Written by hand or by
+  // an agent, never by the host. See docs/keep_out_zones.md.
+  repeated common.Zone zones = 28;
 }
 
 // Tunable constants used by AsyncObserver.pick_and_place_loop

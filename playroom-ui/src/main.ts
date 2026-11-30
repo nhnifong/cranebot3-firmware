@@ -9,6 +9,7 @@ import { Gantry } from './objects/gantry.ts';
 import { Cable } from './objects/cable.ts';
 import { FloorProjection } from './objects/floor_projection.ts';
 import { DynamicRoom } from './objects/dynamic_room.ts'
+import { ZoneOverlay } from './objects/zones.ts';
 import { SightingsManager } from './objects/sightings_manager.ts'
 import { VideoFeed } from './ui/video_feed.ts'
 import { GamepadController } from './ui/gamepad.ts'
@@ -147,6 +148,8 @@ scene.add(dirLight);
 
 // Geometry
 const room = new DynamicRoom(scene);
+// keep out and keep in zones from the robot's config
+const zoneOverlay = new ZoneOverlay(scene);
 
 // Input handler
 const gamepad = new GamepadController();
@@ -903,6 +906,7 @@ function connect(wsUrl: string) {
         else if (update.gantrySightings) sightingsManager.handleSightings(update.gantrySightings);
         else if (update.popMessage) showPopup(update.popMessage);
         else if (update.namedPosition) handleNamedPosition(update.namedPosition);
+        else if (update.zones) zoneOverlay.setZones(update.zones.zones ?? []);
         else if (update.videoReady) handleVideoReady(update.videoReady);
         else if (update.uplinkStatus) handleUplinkStatus(update.uplinkStatus);
         else if (update.driverSlotStatus) handleDriverSlotStatus(update.driverSlotStatus);
@@ -1140,21 +1144,25 @@ function updateFloatingLabels() {
     // Named positions shown as generic markers, labeled just above their rings
   const container = document.getElementById('floating-labels-container');
   const shown = new Set<string>();
-  for (const [name, markerPos] of room.genericMarkerLabels()) {
-    let labelEl = namedPositionLabels.get(name);
+  const markerLabels: [string, string, THREE.Vector3][] = [];
+  for (const [name, markerPos] of room.genericMarkerLabels()) markerLabels.push([name, name, markerPos]);
+  // zone names share the map under their own keys so a zone and a marker may have the same name
+  for (const [name, zonePos] of zoneOverlay.labels()) markerLabels.push([`zone:${name}`, name, zonePos]);
+  for (const [key, name, markerPos] of markerLabels) {
+    let labelEl = namedPositionLabels.get(key);
     if (!labelEl && container) {
       labelEl = document.createElement('div');
       labelEl.className = 'floating-label hidden';
       labelEl.textContent = name;
       container.appendChild(labelEl);
-      namedPositionLabels.set(name, labelEl);
+      namedPositionLabels.set(key, labelEl);
     }
     if (!labelEl) continue;
     pos.copy(markerPos);
     pos.y += 0.1;
     pos.project(camera);
     if (pos.z > 1) continue;
-    shown.add(name);
+    shown.add(key);
     labelEl.classList.remove('hidden');
     const x = (pos.x * halfWidth) + halfWidth;
     const y = -(pos.y * halfHeight) + halfHeight;

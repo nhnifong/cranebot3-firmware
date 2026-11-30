@@ -142,3 +142,37 @@ message RelayCreds {
   // (older UI) it falls back to guessing from its own --telemetry_env.
   string control_plane_host = 3;
 }
+// A point on the floor plan, room coordinates in meters.
+message Vec2 {
+  float x = 1;
+  float y = 2;
+}
+
+enum ZoneKind {
+  // The gripper may not enter this zone.
+  ZONEKIND_KEEP_OUT = 0;
+  // The gripper may not leave this zone. With several keep in zones it must stay inside at
+  // least one of them.
+  ZONEKIND_KEEP_IN = 1;
+}
+
+message Circle {
+  Vec2 center = 1;
+  float radius = 2;
+}
+
+// A region the gantry and gripper are kept out of or kept inside of. It is a vertical
+// extrusion: a horizontal outline (polygon or circle, exactly one) between two heights.
+// It applies to the whole vertical span from the gantry down to the gripper's fingertips.
+// See docs/keep_out_zones.md.
+message Zone {
+  // Shown in the UI and in log messages.
+  string name = 1;
+  ZoneKind kind = 2;
+  // Corners of the outline in order, either winding. At least three.
+  repeated Vec2 polygon = 3;
+  optional Circle circle = 4;
+  // Height limits in meters. Unset means unbounded below or above.
+  optional float z_min = 5;
+  optional float z_max = 6;
+}

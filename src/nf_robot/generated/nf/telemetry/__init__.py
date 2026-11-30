@@ -37,6 +37,7 @@ __all__ = (
     "VidStats",
     "VideoReady",
     "VisibilityStates",
+    "ZoneList",
 )
 
 from dataclasses import dataclass
@@ -966,6 +967,10 @@ class TelemetryItem(betterproto2.Message):
         29, betterproto2.TYPE_MESSAGE, optional=True, group="payload"
     )
 
+    zones: "ZoneList | None" = betterproto2.field(
+        30, betterproto2.TYPE_MESSAGE, optional=True, group="payload"
+    )
+
     retain_key: "str | None" = betterproto2.field(
         14, betterproto2.TYPE_STRING, optional=True
     )
@@ -1119,6 +1124,20 @@ class VisibilityStates(betterproto2.Message):
 default_message_pool.register_message(
     "nf.telemetry", "VisibilityStates", VisibilityStates
 )
+
+
+@dataclass(eq=False, repr=False)
+class ZoneList(betterproto2.Message):
+    """
+    Every keep out and keep in zone in the robot's config. Always sent whole, possibly empty.
+    """
+
+    zones: "list[_common__.Zone]" = betterproto2.field(
+        1, betterproto2.TYPE_MESSAGE, repeated=True
+    )
+
+
+default_message_pool.register_message("nf.telemetry", "ZoneList", ZoneList)
 
 
 from .. import common as _common__

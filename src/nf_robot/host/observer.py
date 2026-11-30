@@ -66,6 +66,7 @@ from nf_robot.host.person_locator import PersonLocator
 from nf_robot.host.visual_servo import VisualServo, GRASP_PROFILES, PROFILE_WANDER, SERVO_MODE_GRASP, SERVO_MODE_OBSERVE, SERVO_MODE_CENTER
 from nf_robot.host.arp_anchor_client import ArpeggioAnchorClient
 from nf_robot.host.position_estimator import Positioner2
+from nf_robot.host.zones import Zones
 from nf_robot.host.telemetry_manager import TelemetryManager, LOCAL, normalize_control_plane_host
 from nf_robot.host.webui_server import WebUiServer
 from nf_robot.host.maneuver import (SafetyPolicy, OverTension, RESERVED_KEY_PREFIXES, ItemImage,
@@ -432,6 +433,9 @@ class AsyncObserver:
         self.config_path = config_path
         self.config = load_config(config_path)
         self.apply_pole_geometry()
+        # keep out and keep in zones from the config, enforced in move_direction_speed
+        self.zones = Zones(self.config)
+        self._last_zone_block_log = 0.0
         self.telemetry_env = telemetry_env
         self.debug = debug
         self.loop_monitor = None  # only created in main() when --debug is passed
@@ -788,6 +792,7 @@ class AsyncObserver:
                 maneuver.send_setup_telemetry()
             except Exception:
                 logger.exception(f'Maneuver {maneuver.name} failed to send setup telemetry')
+        self.send_ui(zones=telemetry.ZoneList(zones=list(self.config.zones)))
         for name, position in self.config.named_positions.items():
             self.send_ui(named_position=telemetry.NamedObjectPosition(
                 name = name,
@@ -6072,7 +6077,18 @@ class AsyncObserver:
         if not self.pe.point_inside_work_area(new_pos):
             speed = 0
             total_velocity = np.zeros(3)
-            
+
+        # or into a keep out zone, or out of a keep in zone
+        if not self.zones.allows_move(starting_pos, new_pos):
+            now = time.monotonic()
+            if now - self._last_zone_block_log > 5:
+                self._last_zone_block_log = now
+                logger.warning(f'Move blocked by zones {self.zones.violated_by(new_pos)}')
+            speed = 0
+            total_velocity = np.zeros(3)
+            # line speeds come from new_pos, so it has to stop too
+            new_pos = starting_pos
+
         lengths_b = np.linalg.norm(new_pos - self.pe.anchor_points, axis=1)
         deltas = lengths_b - lengths_a
         line_speeds = deltas * KINEMATICS_STEP_SCALE

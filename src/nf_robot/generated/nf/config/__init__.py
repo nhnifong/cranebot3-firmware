@@ -491,6 +491,14 @@ class StringmanPilotConfig(betterproto2.Message):
     entered and sent as a number when they parse as one.
     """
 
+    zones: "list[_common__.Zone]" = betterproto2.field(
+        28, betterproto2.TYPE_MESSAGE, repeated=True
+    )
+    """
+    Keep out and keep in zones the gantry and gripper must respect. Written by hand or by
+    an agent, never by the host. See docs/keep_out_zones.md.
+    """
+
 
 default_message_pool.register_message(
     "nf.config", "StringmanPilotConfig", StringmanPilotConfig
