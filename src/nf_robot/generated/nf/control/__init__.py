@@ -24,6 +24,7 @@ __all__ = (
     "SetPoint",
     "SetSwingCancellation",
     "SetTargetModel",
+    "SetZones",
     "SingleComponentAction",
     "TargetModelAction",
 )
@@ -603,6 +604,10 @@ class ControlItem(betterproto2.Message):
         19, betterproto2.TYPE_MESSAGE, optional=True, group="payload"
     )
 
+    set_zones: "SetZones | None" = betterproto2.field(
+        20, betterproto2.TYPE_MESSAGE, optional=True, group="payload"
+    )
+
 
 default_message_pool.register_message("nf.control", "ControlItem", ControlItem)
 
@@ -818,6 +823,22 @@ class SetTargetModel(betterproto2.Message):
 
 
 default_message_pool.register_message("nf.control", "SetTargetModel", SetTargetModel)
+
+
+@dataclass(eq=False, repr=False)
+class SetZones(betterproto2.Message):
+    """
+    Replace every keep out and keep in zone in the robot's config, as edited in the 3D view.
+    Always the whole list. The robot rejects it if any zone is invalid, and either way
+    answers with the zones it has.
+    """
+
+    zones: "list[_common__.Zone]" = betterproto2.field(
+        1, betterproto2.TYPE_MESSAGE, repeated=True
+    )
+
+
+default_message_pool.register_message("nf.control", "SetZones", SetZones)
 
 
 @dataclass(eq=False, repr=False)

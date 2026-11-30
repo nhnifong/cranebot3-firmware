@@ -221,8 +221,8 @@ message StringmanPilotConfig {
   // entered and sent as a number when they parse as one.
   map<string, string> component_vars = 27;
 
-  // Keep out and keep in zones the gantry and gripper must respect. Written by hand or by
-  // an agent, never by the host. See docs/keep_out_zones.md.
+  // Keep out and keep in zones the gantry and gripper must respect. Written by hand, by an
+  // agent, or by the host when they are edited in the UI. See docs/keep_out_zones.md.
   repeated common.Zone zones = 28;
 }
 

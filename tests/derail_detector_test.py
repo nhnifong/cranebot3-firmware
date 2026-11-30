@@ -47,6 +47,25 @@ class TestDerailDetector(unittest.TestCase):
         d.add(0, records(150, -0.3, -2.5), -0.3)
         self.assertEqual(d.verdict(0), (False, None, None))
 
+    def test_short_bursts_are_not_judged(self):
+        # stop-start payout, as when a move keeps being stopped at a zone boundary: each
+        # burst looks stalled and resisted, but none lasts long enough to be judged
+        d = DerailDetector(1)
+        start = 0.0
+        for _ in range(10):
+            d.add(0, records(15, 0.0, lambda k: -2.5 if k % 5 == 0 else 0.2, start), 0.3)
+            d.add(0, records(10, 0.0, 0.2, start + 0.3), 0.0)
+            start += 0.5
+        self.assertEqual(d.verdict(0), (False, None, None))
+
+    def test_long_burst_is_judged_from_its_start(self):
+        # held back until the burst is long enough, then judged including its first records
+        d = DerailDetector(1)
+        d.add(0, records(60, 0.0, lambda k: -2.5 if k % 5 == 0 else 0.2), 0.3)
+        derailed, moved, resisted = d.verdict(0)
+        self.assertTrue(derailed)
+        self.assertAlmostEqual(d.payout_s[0], 59 * 0.02, delta=1e-6)
+
     def test_reset(self):
         d = DerailDetector(2)
         for line in (0, 1):

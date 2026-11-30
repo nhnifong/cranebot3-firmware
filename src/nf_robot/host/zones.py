@@ -9,10 +9,16 @@ gantry (where the lines meet) straight down to the gripper's fingertips. A keep 
 violated when any part of that span is inside it. A keep in zone is violated when any part
 of it is outside. When there are several keep in zones the span only has to be inside one.
 
-Enforcement lives in AsyncObserver.move_direction_speed, which refuses any commanded velocity
-that would carry the robot into a violation. If the robot is already in violation (a zone
+Enforcement is off until the 'zones on' debug command turns it on, and does not persist across
+restarts. When on, it lives in AsyncObserver.move_direction_speed. A commanded velocity that
+would carry the robot into a violation is cut back to its part along the boundary, so the
+robot slides along zone edges, or stopped if no such part is allowed. If the robot is already in violation (a zone
 was added on top of it, or the estimate drifted) moves that reduce the violation are still
 allowed, so it can always be driven back out.
+
+The work area (inside the pull point polygon, below the lowest pull point, above the floor)
+is applied the same way, as a keep in constraint that is always enforced and intersected
+with the zones rather than joined to them.
 
 Run this module on a config file to check the zones in it:
 
@@ -37,6 +43,10 @@ GRIPPER_BELOW_ORIGIN = 0.15
 
 # Below this a violation counts as none, so floating point noise on a boundary can't trap a move.
 EPSILON = 1e-4
+# (m) step for the finite differences that find which way the violation grows
+GRADIENT_STEP = 1e-3
+# how many times slide re-projects; more than one is only needed at corners and curves
+SLIDE_ITERATIONS = 4
 
 
 @dataclass
@@ -97,10 +107,16 @@ def validate_zone(zone: common.Zone) -> list[str]:
 class Zones:
     """The zones of one config, ready to test positions against."""
 
-    def __init__(self, config):
+    def __init__(self, config, positioner=None):
         self.config = config
         self.keep_out: list[_Shape] = []
         self.keep_in: list[_Shape] = []
+        # off by default while zone behavior is still being worked out on real robots.
+        # The work area is enforced regardless.
+        self.enforced = False
+        # supplies the work area (the pull point polygon and ceiling) as it is now, so it
+        # follows recalibration. None for no work area.
+        self.positioner = positioner
         self.reload()
 
     def reload(self):
@@ -132,45 +148,95 @@ class Zones:
         if self.keep_in or self.keep_out:
             logger.info(f'Loaded {len(self.keep_out)} keep out and {len(self.keep_in)} keep in zones')
 
-    def __bool__(self):
-        return bool(self.keep_in or self.keep_out)
-
     def gantry_drop(self):
         """Vertical distance from the gantry down to the gripper's fingertips."""
         return pole_geometry(self.config).gantry_to_gripper + GRIPPER_BELOW_ORIGIN
 
-    def violation(self, gantry_pos):
-        """Total distance in meters by which the robot hanging at gantry_pos breaks the
-        zones. Zero when it breaks none."""
-        if not self:
-            return 0.0
+    def _work_area(self):
+        """The work area as a keep in shape: the gantry inside the pull point polygon, no
+        higher than the lowest pull point and no lower than the floor. It bounds the gantry,
+        not the gripper, so its floor sits a gantry drop below z=0 for the span check."""
+        pe = self.positioner
+        if pe is None or pe.work_area is None:
+            return None
+        return _Shape(name='work area', keep_in=True, polygon=pe.work_area, center=None,
+                      radius=0.0, z_min=-self.gantry_drop(), z_max=float(pe.ceiling_z))
+
+    def _breaches(self, gantry_pos, user_zones):
+        """(names, violation) for each separate constraint on the robot hanging at gantry_pos:
+        the work area, then if user_zones, each keep out zone and the keep in zones together."""
         xy = gantry_pos[:2]
         z_hi = float(gantry_pos[2])
         z_lo = z_hi - self.gantry_drop()
-        total = sum(s.violation(xy, z_lo, z_hi) for s in self.keep_out)
+        work_area = self._work_area()
+        if work_area is not None:
+            yield [work_area.name], work_area.violation(xy, z_lo, z_hi)
+        if not user_zones:
+            return
+        for s in self.keep_out:
+            yield [s.name], s.violation(xy, z_lo, z_hi)
         if self.keep_in:
-            total += min(s.violation(xy, z_lo, z_hi) for s in self.keep_in)
+            # the keep in zones are a union: inside any one of them is enough
+            yield [s.name for s in self.keep_in], min(s.violation(xy, z_lo, z_hi) for s in self.keep_in)
+
+    def violation(self, gantry_pos, user_zones=None):
+        """Total distance in meters by which the robot hanging at gantry_pos breaks the work
+        area and, if user_zones (default: while enforced), the zones. Zero when it breaks none."""
+        if user_zones is None:
+            user_zones = self.enforced
+        total = sum(v for _, v in self._breaches(gantry_pos, user_zones))
         return total if total > EPSILON else 0.0
 
-    def violated_by(self, gantry_pos):
-        """Names of the zones the robot hanging at gantry_pos breaks, for messages."""
-        xy = gantry_pos[:2]
-        z_hi = float(gantry_pos[2])
-        z_lo = z_hi - self.gantry_drop()
-        names = [s.name for s in self.keep_out if s.violation(xy, z_lo, z_hi) > EPSILON]
-        if self.keep_in and min(s.violation(xy, z_lo, z_hi) for s in self.keep_in) > EPSILON:
-            names += [s.name for s in self.keep_in]
-        return names
+    def violated_by(self, gantry_pos, user_zones=None):
+        """Names of what the robot hanging at gantry_pos breaks, for messages."""
+        if user_zones is None:
+            user_zones = self.enforced
+        return [n for names, v in self._breaches(gantry_pos, user_zones) if v > EPSILON for n in names]
 
     def allows_move(self, start_pos, new_pos):
         """True if moving from start_pos to new_pos is permitted: it ends in no violation,
         or it reduces a violation the robot was already in."""
-        if not self:
-            return True
         after = self.violation(new_pos)
         if after == 0.0:
             return True
         return after < self.violation(start_pos) - EPSILON
+
+    def _gradient(self, pos):
+        g = np.zeros(3)
+        for i in range(3):
+            d = np.zeros(3)
+            d[i] = GRADIENT_STEP
+            g[i] = (self.violation(pos + d) - self.violation(pos - d)) / (2 * GRADIENT_STEP)
+        return g
+
+    def slide(self, start_pos, new_pos):
+        """The nearest permitted end for a move from start_pos to new_pos: new_pos itself if
+        the move is allowed, otherwise new_pos pulled back onto the boundaries it crosses.
+        The part of the move along those boundaries survives, so a move pushed into an edge
+        slides along it, and one pushed straight in still closes the gap to it. Never longer
+        than the original move. None if no permitted end can be found."""
+        start_pos = np.asarray(start_pos, dtype=float)
+        new_pos = np.asarray(new_pos, dtype=float)
+        if self.allows_move(start_pos, new_pos):
+            return new_pos
+        p = new_pos.copy()
+        for _ in range(SLIDE_ITERATIONS):
+            v = self.violation(p)
+            if v == 0.0:
+                break
+            g = self._gradient(p)
+            g2 = float(np.dot(g, g))
+            if g2 < 1e-12:
+                return None
+            # a Newton step to where the violation reaches zero, along its steepest ascent
+            p = p - g * (v / g2)
+        step = p - start_pos
+        max_step = np.linalg.norm(new_pos - start_pos)
+        length = np.linalg.norm(step)
+        if length > max_step:
+            # pulled back from deep in a violation; no faster than the move asked for
+            p = start_pos + step * (max_step / length)
+        return p if self.allows_move(start_pos, p) else None
 
 
 def main(argv):
@@ -195,10 +261,10 @@ def main(argv):
             print(f'ok       {zone.name or "(unnamed zone)"} ({kind})')
     zones = Zones(config)
     pos = np.array([config.last_gantry_pos.x, config.last_gantry_pos.y, config.last_gantry_pos.z])
-    broken = zones.violated_by(pos)
+    broken = zones.violated_by(pos, user_zones=True)
     if broken:
         print(f'Note: the last saved gantry position {pos.round(3).tolist()} is in violation of {broken}. '
-              'The robot will only be allowed to move in directions that leave the violation.')
+              'With enforcement on, the robot will only be allowed to move in directions that leave the violation.')
     return 0 if ok else 1
 
 

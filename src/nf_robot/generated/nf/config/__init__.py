@@ -495,8 +495,8 @@ class StringmanPilotConfig(betterproto2.Message):
         28, betterproto2.TYPE_MESSAGE, repeated=True
     )
     """
-    Keep out and keep in zones the gantry and gripper must respect. Written by hand or by
-    an agent, never by the host. See docs/keep_out_zones.md.
+    Keep out and keep in zones the gantry and gripper must respect. Written by hand, by an
+    agent, or by the host when they are edited in the UI. See docs/keep_out_zones.md.
     """
 
 

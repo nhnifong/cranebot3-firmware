@@ -10,6 +10,7 @@ import { Cable } from './objects/cable.ts';
 import { FloorProjection } from './objects/floor_projection.ts';
 import { DynamicRoom } from './objects/dynamic_room.ts'
 import { ZoneOverlay } from './objects/zones.ts';
+import { ZoneEditor } from './objects/zone_editor.ts';
 import { SightingsManager } from './objects/sightings_manager.ts'
 import { VideoFeed } from './ui/video_feed.ts'
 import { GamepadController } from './ui/gamepad.ts'
@@ -150,6 +151,15 @@ scene.add(dirLight);
 const room = new DynamicRoom(scene);
 // keep out and keep in zones from the robot's config
 const zoneOverlay = new ZoneOverlay(scene);
+// dragging zone faces in the 3D view, while turned on from the menu
+const zoneEditor = new ZoneEditor({
+  scene, camera, dom: renderer.domElement, controls, overlay: zoneOverlay,
+  onCommit: (zones) => sendControl([nf.control.ControlItem.create({ setZones: { zones } })]),
+  onActiveChange: (active) => {
+    document.getElementById('toggle-edit-zones-indicator')?.classList.toggle('status-offline', !active);
+    if (active) clearHover();
+  },
+});
 
 // Input handler
 const gamepad = new GamepadController();
@@ -906,7 +916,7 @@ function connect(wsUrl: string) {
         else if (update.gantrySightings) sightingsManager.handleSightings(update.gantrySightings);
         else if (update.popMessage) showPopup(update.popMessage);
         else if (update.namedPosition) handleNamedPosition(update.namedPosition);
-        else if (update.zones) zoneOverlay.setZones(update.zones.zones ?? []);
+        else if (update.zones) zoneEditor.setZones(update.zones.zones ?? []);
         else if (update.videoReady) handleVideoReady(update.videoReady);
         else if (update.uplinkStatus) handleUplinkStatus(update.uplinkStatus);
         else if (update.driverSlotStatus) handleDriverSlotStatus(update.driverSlotStatus);
@@ -2255,6 +2265,13 @@ function initRunMenu() {
     });
   }
 
+  document.getElementById('action-toggle-edit-zones')?.addEventListener('click', (e) => {
+    // Keep the menu open: the document-level handler closes it on any click.
+    e.stopPropagation();
+    if (!canSendControl()) return; // spectators can't save an edit
+    zoneEditor.setActive(!zoneEditor.active);
+  });
+
   document.getElementById('action-get-ticket')?.addEventListener('click', () => {
     closeMenus();
     handleGetTicket();
@@ -3207,6 +3224,8 @@ window.addEventListener('pointermove', (event) => {
     clearHover();
     return;
   }
+  // while editing zones the pointer is the zone editor's
+  if (zoneEditor.active) return;
 
   mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
   mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
@@ -3295,6 +3314,7 @@ window.addEventListener('pointermove', (event) => {
 window.addEventListener('click', (event) => {
   if (event.target !== renderer.domElement) return;
   if (pressDragged) return;
+  if (zoneEditor.active) return;
   raycaster.setFromCamera(mouse, camera);
   const intersects = raycaster.intersectObjects(scene.children, true);
   if (currentHoverType) {

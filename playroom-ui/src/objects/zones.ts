@@ -3,19 +3,42 @@ import { nf } from '../generated/proto_bundle.js';
 
 // Heights drawn for a zone with no z limit. Below the floor and above the ceiling mean
 // nothing to the robot, so the drawing stops there.
-const FLOOR_Z = 0;
-const UNBOUNDED_TOP_Z = 2.4;
+export const FLOOR_Z = 0;
+export const UNBOUNDED_TOP_Z = 2.4;
 
 const KEEP_OUT_COLOR = 0xe5484d;
 const KEEP_IN_COLOR = 0x30a46c;
+const FILL_OPACITY = 0.06;
+const EDGE_OPACITY = 0.4;
+
+/** Room (x, y, z), z up, as a three.js point: the scene's y is up and its z is room -y. */
+export function roomToThree(x: number, y: number, z: number): THREE.Vector3 {
+  return new THREE.Vector3(x, z, -y);
+}
+
+/** The height a zone is drawn down to. */
+export function zoneBottom(zone: nf.common.IZone): number {
+  return zone.zMin ?? FLOOR_Z;
+}
+
+/** The height a zone is drawn up to. */
+export function zoneTop(zone: nf.common.IZone): number {
+  return zone.zMax ?? UNBOUNDED_TOP_Z;
+}
+
+export function zoneColor(zone: nf.common.IZone): number {
+  return zone.kind === nf.common.ZoneKind.ZONEKIND_KEEP_IN ? KEEP_IN_COLOR : KEEP_OUT_COLOR;
+}
 
 /**
  * Keep out and keep in zones from the robot's config, drawn as translucent extrusions.
- * Read only: zones are written into the config file, never from the UI.
+ * They are edited through ZoneEditor, which sends the robot the whole list.
  */
 export class ZoneOverlay {
   private root = new THREE.Group();
   private labelPoints: [string, THREE.Vector3][] = [];
+  private zoneList: nf.common.IZone[] = [];
+  private fillMeshes: THREE.Mesh[] = [];
 
   constructor(scene: THREE.Scene) {
     this.root.name = 'zones';
@@ -33,14 +56,16 @@ export class ZoneOverlay {
       });
     }
     this.labelPoints = [];
+    this.zoneList = zones;
+    this.fillMeshes = [];
 
-    for (const zone of zones) {
+    zones.forEach((zone, index) => {
       const shape = outline(zone);
-      if (!shape) continue;
-      const zMin = zone.zMin ?? FLOOR_Z;
-      const zMax = zone.zMax ?? UNBOUNDED_TOP_Z;
+      if (!shape) return;
+      const zMin = zoneBottom(zone);
+      const zMax = zoneTop(zone);
       const height = zMax - zMin;
-      if (!(height > 0)) continue;
+      if (!(height > 0)) return;
 
       const geometry = new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false, curveSegments: 32 });
       // the shape is drawn in room x,y and extruded along +z. Rotating -90 degrees about x
@@ -48,15 +73,18 @@ export class ZoneOverlay {
       geometry.rotateX(-Math.PI / 2);
       geometry.translate(0, zMin, 0);
 
-      const color = zone.kind === nf.common.ZoneKind.ZONEKIND_KEEP_IN ? KEEP_IN_COLOR : KEEP_OUT_COLOR;
+      const color = zoneColor(zone);
       const group = new THREE.Group();
       group.name = zone.name ?? '';
-      group.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
-        color, transparent: true, opacity: 0.12, depthWrite: false, side: THREE.DoubleSide,
-      })));
+      const fill = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+        color, transparent: true, opacity: FILL_OPACITY, depthWrite: false, side: THREE.DoubleSide,
+      }));
+      fill.userData.zoneIndex = index;
+      this.fillMeshes.push(fill);
+      group.add(fill);
       group.add(new THREE.LineSegments(
         new THREE.EdgesGeometry(geometry, 30),
-        new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.7 }),
+        new THREE.LineBasicMaterial({ color, transparent: true, opacity: EDGE_OPACITY }),
       ));
       this.root.add(group);
 
@@ -66,7 +94,17 @@ export class ZoneOverlay {
         this.labelPoints.push([zone.name, new THREE.Vector3(
           (box.min.x + box.max.x) / 2, box.max.y, (box.min.z + box.max.z) / 2)]);
       }
-    }
+    });
+  }
+
+  /** The zones as last drawn, in order. */
+  public zones(): nf.common.IZone[] {
+    return this.zoneList;
+  }
+
+  /** The filled solid of each drawn zone, tagged with userData.zoneIndex, for picking. */
+  public pickables(): THREE.Mesh[] {
+    return this.fillMeshes;
   }
 
   /** Name and world position of the top center of every named zone, for floating labels. */
@@ -75,7 +113,7 @@ export class ZoneOverlay {
   }
 }
 
-function outline(zone: nf.common.IZone): THREE.Shape | null {
+export function outline(zone: nf.common.IZone): THREE.Shape | null {
   if (zone.polygon && zone.polygon.length >= 3) {
     return new THREE.Shape(zone.polygon.map((p) => new THREE.Vector2(p.x ?? 0, p.y ?? 0)));
   }

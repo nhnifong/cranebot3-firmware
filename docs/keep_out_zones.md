@@ -4,6 +4,14 @@ This is for agents (and people) adding zones to a Stringman robot's config. Ther
 UI for creating zones. You write them into the config JSON by hand; the UI then draws
 any that are present (keep out in red, keep in in green, each labeled with its name).
 
+Existing zones can be resized in the UI. Turn on **Edit zones** in the menu, hover a face
+of a zone to highlight it, and drag it along its normal: the top and bottom change `zMax`
+and `zMin`, a side of a polygon moves that edge (its neighbors keep their directions),
+and the side of a circle changes its radius. A bottom dragged within 2 cm of the floor
+lands at `zMin: 0.0001`. Each finished drag sends the whole zone list to the robot, which
+saves it to the config and applies it at once. If any zone is invalid the robot keeps
+what it had and the drawing snaps back. Escape cancels a drag, or turns editing off.
+
 ## What a zone is
 
 A zone is a vertical extrusion: a horizontal outline, either a polygon or a circle, that
@@ -94,11 +102,17 @@ as written below. Enum values are written out in full.
 
 Each zone has exactly one of `polygon` or `circle`. For a box, use a four-corner polygon.
 
+For a zone meant to sit on the floor, set `zMin` to `0.0001` rather than `0`. A bottom face
+exactly at the floor z-fights with the floor in the UI. On a keep in zone, any `zMin` is a
+real limit: with enforcement on, the robot stops when the fingertips would reach that
+height, which blocks grasps on the floor.
+
 ## Rules for editing the file
 
 1. **Stop the host first.** `stringman-headless` writes its config back out (for example
    the last gantry position on shutdown), which overwrites edits made while it runs.
-   Zones are read once at startup.
+   Zones are read once at startup. Edits made in the UI don't have this problem: the
+   host makes them itself.
 2. **Field names must be exact.** A misspelled field inside a zone (for example `radius`
    at the zone level instead of inside `circle`) makes the whole config fail to load and
    the host will not start. Unknown fields are only tolerated at the top level.
@@ -118,14 +132,29 @@ Each zone has exactly one of `polygon` or `circle`. For a box, use a four-corner
 
 ## How enforcement behaves
 
-Zones are enforced in `AsyncObserver.move_direction_speed`, which every gantry movement
-goes through (gamepad, AI policies, maneuvers, swing cancellation). Before each velocity
-command it looks 0.1 s ahead. If the move would end in a zone violation, the gantry is
-stopped and a warning naming the zones is logged (at most every 5 s).
+Enforcement starts off each time the host starts. Zones are still loaded and drawn, but
+nothing is blocked until the `zones on` debug command turns it on. `zones off` turns it
+off again. The setting is not saved.
+
+With enforcement on, zones are enforced in `AsyncObserver.move_direction_speed`, which every
+gantry movement goes through (gamepad, AI policies, maneuvers, swing cancellation). Before
+each velocity command it looks 0.1 s ahead. If the move would end in a zone violation, that
+end point is pulled back onto the zone boundary, and the gantry moves there instead. What
+is left of the move is its part along the boundary, so a move pushed into an edge slides
+along it, and a move pushed straight at an edge stops at the edge. At a corner it stops
+in the corner. If no permitted end point can be found, the gantry is stopped.
 
 If the robot is already in violation, for example a zone was drawn on top of where it
-was parked, it is not frozen: any move that reduces the violation is allowed, so it can
-be driven out the shortest way. Moves that keep or deepen the violation are stopped.
+was parked, it is not frozen: any move that reduces the violation is allowed, and a move
+that doesn't is turned toward the nearest way out, no faster than it was asked to go.
+
+The work area is handled the same way, as a keep in zone that is always on, even with
+`zones off`: the gantry must stay inside the polygon of the four pull points, below the
+lowest pull point and above the floor. It is intersected with your zones, so a keep in
+zone that reaches past the work area does not let the robot leave it. It follows the
+anchor positions as they are recalibrated.
+
+Slides are logged at info and stops as warnings, each naming the zones, at most every 5 s.
 
 Zones do not apply to manual single-line jogs or calibration line moves, which bypass
 `move_direction_speed`.

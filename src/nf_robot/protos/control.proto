@@ -166,6 +166,13 @@ message AddTargetInRoom {
   float y = 2;
 }
 
+// Replace every keep out and keep in zone in the robot's config, as edited in the 3D view.
+// Always the whole list. The robot rejects it if any zone is invalid, and either way
+// answers with the zones it has.
+message SetZones {
+  repeated nf.common.Zone zones = 1;
+}
+
 message DeleteTarget {
   string target_id = 1;
 
@@ -299,6 +306,7 @@ message ControlItem {
     PopupAck popup_ack = 17;
     nf.common.RelayCreds addRelayCreds = 18;
     AddTargetInRoom add_room_target = 19;
+    SetZones set_zones = 20;
   }
 }
 

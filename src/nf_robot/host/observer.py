@@ -66,7 +66,7 @@ from nf_robot.host.person_locator import PersonLocator
 from nf_robot.host.visual_servo import VisualServo, GRASP_PROFILES, PROFILE_WANDER, SERVO_MODE_GRASP, SERVO_MODE_OBSERVE, SERVO_MODE_CENTER
 from nf_robot.host.arp_anchor_client import ArpeggioAnchorClient
 from nf_robot.host.position_estimator import Positioner2
-from nf_robot.host.zones import Zones
+from nf_robot.host.zones import Zones, validate_zone
 from nf_robot.host.telemetry_manager import TelemetryManager, LOCAL, normalize_control_plane_host
 from nf_robot.host.webui_server import WebUiServer
 from nf_robot.host.maneuver import (SafetyPolicy, OverTension, RESERVED_KEY_PREFIXES, ItemImage,
@@ -147,14 +147,14 @@ BUILTIN_COMMANDS = frozenset({
 })
 BUILTIN_CONTROL_FIELDS = frozenset({
     'command', 'move', 'gantry_goal_pos', 'jog_spool', 'debug', 'set_swing_cancellation',
-    'single_component_action', 'set_point', 'popup_ack', 'add_relay_creds',
+    'single_component_action', 'set_point', 'popup_ack', 'add_relay_creds', 'set_zones',
 })
 BUILTIN_VERBS = frozenset({
     'spincal', 'spin-recover', 'fingercal', 'eyelets', 'gripcards', 'stow', 'upright', 'swinglatency',
     'swinglatencycal', 'polecal', 'reset_wrist', 'spind', 'sync_timezone', 'pull_logs', 'fan',
     'untwist', 'setvar', 'savevar', 'spoollog', 'holdtension', 'tensionreg', 'findorigin', 'centerorigin',
     'servograsp', 'servowatch', 'servocenter', 'servoloop', 'heighthold', 'grab-profile',
-    'feedback',
+    'feedback', 'zones',
 })
 # (seconds) how far a wrist record may be from a frame's capture time and still describe
 # where the wrist was when that frame was taken. Grip sensors arrive with the gripper's
@@ -433,7 +433,8 @@ class AsyncObserver:
         self.config_path = config_path
         self.config = load_config(config_path)
         self.apply_pole_geometry()
-        # keep out and keep in zones from the config, enforced in move_direction_speed
+        # keep out and keep in zones from the config, enforced in move_direction_speed once
+        # the 'zones on' debug command turns enforcement on
         self.zones = Zones(self.config)
         self._last_zone_block_log = 0.0
         self.telemetry_env = telemetry_env
@@ -455,6 +456,8 @@ class AsyncObserver:
         self.shape_tracker = None
         # Position Estimator. this used to be a seperate process so it's still somewhat independent.
         self.pe = Positioner2(self.datastore, self)
+        # moves are kept in the work area through the zones, as a keep in zone
+        self.zones.positioner = self.pe
         self.locate_anchor_task = None
         # only one motion task can be active at a time
         self.motion_task = None
@@ -911,12 +914,43 @@ class AsyncObserver:
         elif item.add_relay_creds is not None:
             self._handle_add_relay_creds(item.add_relay_creds)
 
+        elif item.set_zones is not None:
+            self._handle_set_zones(item.set_zones)
+
         else:
             for field, handler in self._maneuver_controls.items():
                 payload = getattr(item, field, None)
                 if payload is not None:
                     r = await self._run_maneuver_handler(handler, False, None, None, payload)
                     break
+
+    def _handle_set_zones(self, item: control.SetZones):
+        """Replace the config's zones with ones edited in the UI. All or nothing: if any is
+        invalid none are taken. Either way the UI is sent the zones in force, so a rejected
+        edit snaps back."""
+        problems = [p for zone in item.zones for p in validate_zone(zone)]
+        if problems:
+            logger.warning(f'Rejected zone edit: {"; ".join(problems)}')
+            self.send_ui(pop_message=telemetry.Popup(message=f'Zone edit not saved: {problems[0]}'))
+        else:
+            # the wire carries 32 bit floats; rounding keeps 0.3 from being saved as 0.30000001
+            for zone in item.zones:
+                for p in zone.polygon:
+                    p.x, p.y = round(p.x, 4), round(p.y, 4)
+                if zone.circle is not None:
+                    zone.circle.radius = round(zone.circle.radius, 4)
+                    if zone.circle.center is not None:
+                        c = zone.circle.center
+                        c.x, c.y = round(c.x, 4), round(c.y, 4)
+                if zone.z_min is not None:
+                    zone.z_min = round(zone.z_min, 4)
+                if zone.z_max is not None:
+                    zone.z_max = round(zone.z_max, 4)
+            self.config.zones = list(item.zones)
+            save_config(self.config, self.config_path)
+            self.zones.reload()
+            logger.info(f'Zones edited in the UI: {[z.name for z in item.zones]}')
+        self.send_ui(zones=telemetry.ZoneList(zones=list(self.config.zones)))
 
     async def _handle_set_point(self, item: control.SetPoint):
         """Set either the route source or destination (the To: and From: fields in the UI)"""
@@ -1729,6 +1763,14 @@ class AsyncObserver:
                 self.set_height_hold(parts[1] == 'on')
             else:
                 logger.warning(f'invalid heighthold command, expected "heighthold on|off": {item.action}')
+        if words and words[0] == 'zones':
+            # 'zones on|off' turns keep out and keep in zone enforcement on or off until restart
+            if len(words) == 2 and words[1] in ('on', 'off'):
+                self.zones.enforced = words[1] == 'on'
+                logger.info(f'Zone enforcement {words[1]}')
+            else:
+                logger.warning(f'invalid zones command, expected "zones on|off": {item.action}. '
+                               f'Enforcement is {"on" if self.zones.enforced else "off"}')
         if item.action.startswith('tensionreg'):
             parts = item.action.split()
             if len(parts) == 2:
@@ -6073,21 +6115,33 @@ class AsyncObserver:
         # line lengths at new pos
         new_pos = starting_pos + (total_velocity / KINEMATICS_STEP_SCALE)
         
-        # zero the speed if this would move the gantry out of the work area
-        if not self.pe.point_inside_work_area(new_pos):
-            speed = 0
-            total_velocity = np.zeros(3)
+        # the share of the drive sources' velocity that survives the limits below
+        drive_scale = min(1.0, speed_limit / requested_speed) if requested_speed > 0 else 0.0
 
-        # or into a keep out zone, or out of a keep in zone
+        # a move out of the work area, into a keep out zone, or out of a keep in zone, slides
+        # along the edge, or stops if no part of it is allowed
+        zone_correction = np.zeros(3)
         if not self.zones.allows_move(starting_pos, new_pos):
+            slid = self.zones.slide(starting_pos, new_pos)
             now = time.monotonic()
             if now - self._last_zone_block_log > 5:
                 self._last_zone_block_log = now
-                logger.warning(f'Move blocked by zones {self.zones.violated_by(new_pos)}')
-            speed = 0
-            total_velocity = np.zeros(3)
-            # line speeds come from new_pos, so it has to stop too
-            new_pos = starting_pos
+                if slid is None:
+                    logger.warning(f'Move blocked by zones {self.zones.violated_by(new_pos)}')
+                else:
+                    logger.info(f'Move slid along zones {self.zones.violated_by(new_pos)}')
+            if slid is None:
+                speed = 0
+                total_velocity = np.zeros(3)
+                drive_scale = 0.0
+                # line speeds come from new_pos, so it has to stop too
+                new_pos = starting_pos
+            else:
+                # what the zones took off, so height hold doesn't integrate motion that never happens
+                zone_correction = (new_pos - slid) * KINEMATICS_STEP_SCALE
+                total_velocity = (slid - starting_pos) * KINEMATICS_STEP_SCALE
+                speed = np.linalg.norm(total_velocity)
+                new_pos = slid
 
         lengths_b = np.linalg.norm(new_pos - self.pe.anchor_points, axis=1)
         deltas = lengths_b - lengths_a
@@ -6100,8 +6154,8 @@ class AsyncObserver:
         ])
             
         self.pe.record_commanded_vel(total_velocity)
-        # scaled down, or zeroed, by the same limits as the total
-        self.drive_velocity = drive_velocity * (np.linalg.norm(total_velocity) / requested_speed if requested_speed > 0 else 0.0)
+        # scaled down, zeroed or slid by the same limits as the total
+        self.drive_velocity = drive_velocity * drive_scale - zone_correction
         return total_velocity
 
     def get_last_frame(self, camera_key):
