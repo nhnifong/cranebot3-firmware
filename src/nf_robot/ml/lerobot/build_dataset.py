@@ -88,6 +88,14 @@ Recipe format (YAML or JSON), e.g. recipe.yaml:
       episode_end_seconds: 1.0
       blend_seconds: 0.5
       rotate_contact_vec: false
+    dream_eef:                                # optional; rewrite state and action into the
+      enabled: true                           # 20-wide end-effector body Dream-1 fine-tunes on
+      overhead_anchor: 0                      # (see ml/dream_one/dream_dataset.py). Runs on the
+      action_lead_frames: 1                   # merged dataset. Needs gripper_pos_*, spin and
+                                              # finger_angle in keep_state_features, and the
+                                              # anchor_poses feature. Not with label_contact_actions.
+    vcodec: libx264                           # optional; encoder for the resized videos
+    crf: 23                                   # (default libsvtav1 at crf 30)
     recompute_stats: false                    # optional extra full stats pass (merge already writes stats)
     upload: false                             # optional; may also be forced with --upload
 
@@ -518,6 +526,23 @@ def load_recipe(path: Path) -> dict:
     if label is not None and not isinstance(label, dict):
         raise ValueError("'label_contact_actions' must be a mapping if present")
 
+    dream = recipe.get("dream_eef")
+    if dream is not None and not isinstance(dream, dict):
+        raise ValueError("'dream_eef' must be a mapping if present")
+    if dream and dream.get("enabled"):
+        unknown = set(dream) - {"enabled", "overhead_anchor", "action_lead_frames"}
+        if unknown:
+            raise ValueError(f"Unknown keys in 'dream_eef': {sorted(unknown)}")
+        if label and label.get("enabled"):
+            raise ValueError("'dream_eef' replaces the action, so 'label_contact_actions' cannot run with it")
+        from nf_robot.ml.dream_one.dream_dataset import NEEDED_STATE
+        keep = recipe.get("keep_state_features")
+        if keep is not None and not set(NEEDED_STATE) <= set(keep):
+            raise ValueError(f"'dream_eef' needs {NEEDED_STATE} in keep_state_features")
+        if recorded_calibration.ANCHOR_POSES_KEY in (recipe.get("drop_features") or []):
+            raise ValueError(f"'dream_eef' places each room's base frame from "
+                             f"'{recorded_calibration.ANCHOR_POSES_KEY}'; do not drop it")
+
     action_space = recipe.get("action_space")
     if action_space is not None and action_space not in _ACTION_SPACES:
         raise ValueError(
@@ -793,6 +818,9 @@ def build(
     trim_cfg = recipe.get("trim_to_grasp") or {}
     label_cfg = recipe.get("label_contact_actions") or {}
     do_label = bool(label_cfg.get("enabled", False))
+    dream_cfg = recipe.get("dream_eef") or {}
+    do_dream = bool(dream_cfg.get("enabled", False))
+    encode_kwargs = {k: recipe[k] for k in ("vcodec", "crf") if k in recipe}
     do_recompute = bool(recipe.get("recompute_stats", False))
     do_upload = upload or bool(recipe.get("upload", False))
 
@@ -874,6 +902,7 @@ def build(
                 backfill_anchor_poses=backfill_anchor_poses,
                 # a named space is a subset of the recorded components, so it's a trim
                 keep_action_features=_ACTION_SPACES[action_space] if action_space else None,
+                **encode_kwargs,
             )
             validate_dataset(repo_id, converted_root, expected_camera_mode=camera_mode,
                              decode_videos=verify_decode)
@@ -959,6 +988,18 @@ def build(
                 shutil.move(str(staging_root), str(output_root))
             raise
         shutil.rmtree(staging_root, ignore_errors=True)
+        validate_dataset(output_repo_id, output_root, expected_camera_mode=camera_mode,
+                         decode_videos=verify_decode)
+
+    # Step 4c: optional rewrite into Dream-1's end-effector body (state, action and their stats).
+    if do_dream:
+        from nf_robot.ml.dream_one.dream_dataset import convert_to_dream_eef
+        logging.info(f"Rewriting '{output_repo_id}' state and action for Dream-1")
+        convert_to_dream_eef(
+            output_root,
+            overhead_anchor=int(dream_cfg.get("overhead_anchor", 0)),
+            action_lead_frames=int(dream_cfg.get("action_lead_frames", 1)),
+        )
         validate_dataset(output_repo_id, output_root, expected_camera_mode=camera_mode,
                          decode_videos=verify_decode)
 

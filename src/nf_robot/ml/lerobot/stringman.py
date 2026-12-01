@@ -80,6 +80,9 @@ _CAMERA_MODES: dict[str, dict[int, tuple[int, int]]] = {
     # Every real camera at the resolution it is recorded at, without the ortho floor view,
     # which is synthesized from the anchor cameras rather than seen. For end to end models.
     "all_original":      {0: (684, 384), 1: (960, 544), 2: (960, 544)},
+    # Every real camera at exactly 16:9 and the size Dream-1 reads (it stretches to 320x176).
+    # For fine-tuning Dream-1, which reads at most three cameras.
+    "dream_320":         {0: (320, 180), 1: (320, 180), 2: (320, 180)},
 }
 
 # action_space -> ordered list of action component names.
@@ -241,6 +244,7 @@ class StringmanLeRobot(Robot):
         # degrees each anchor's camera mount is tilted off the anchor, which the poses
         # alone do not say. Only arpeggio anchors report it.
         self.anchor_cam_tilt = []
+        self.anchor_eyelets = []
 
         self.events = events
 
@@ -261,6 +265,8 @@ class StringmanLeRobot(Robot):
             f: np.zeros((h, w, 3), dtype=np.uint8)
             for f, (w, h) in self.camera_specs.items()
         }
+        # time.monotonic() at which each feed's last frame was decoded; 0 until the first one
+        self.last_image_times = {f: 0.0 for f in self.camera_specs}
 
         # Watches for a camera whose image stops changing, which otherwise ruins
         # every episode from then on without anything else looking wrong.
@@ -388,6 +394,8 @@ class StringmanLeRobot(Robot):
             (tonp(p.rotation), tonp(p.position)) for p in item.poses
         ]
         self.anchor_cam_tilt = list(item.tilt or [])
+        # arpeggio anchors only: where each anchor's indirect line meets the frame
+        self.anchor_eyelets = [tonp(e) for e in (item.eyelets or [])]
 
     def _handle_pos_estimate(self, item: telemetry.PositionEstimate):
         self.last_observed_vel = tonp(item.gantry_velocity)
@@ -524,6 +532,7 @@ class StringmanLeRobot(Robot):
 
                 with self.camera_locks[feed_num]:
                     self.last_images[feed_num] = frame
+                    self.last_image_times[feed_num] = time.monotonic()
         except av.error.TimeoutError:
             return
         finally:
