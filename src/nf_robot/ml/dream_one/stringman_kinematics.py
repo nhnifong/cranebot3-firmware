@@ -31,7 +31,8 @@ TCP_BELOW_GRIPPER_POSE_M = 0.08255
 JAW_ANGLE_IN_GRIPPER_FRAME_RAD = 0.0
 # The fingers point straight down (room -z) when the gripper hangs free.
 
-# --- Gripper opening: GripperSensors.angle runs from full open (-90) to full closed (90) ---
+# --- Gripper opening: GripperSensors.angle runs from full open (-90) to full closed (90),
+# confirmed by the robot's owner 2026-11-30 ---
 FINGER_OPEN_DEG = -90.0
 FINGER_CLOSED_DEG = 90.0
 
@@ -61,11 +62,14 @@ EEF_WIDTH = sum(width for _, width in EEF_PARTS)
 EEF_NAMES = [f"{name}_{i}" for name, width in EEF_PARTS for i in range(width)]
 
 # Camera roles of the fine-tuning body -> the dataset's video keys. Role names are settled when
-# the body is registered (add_embodiment), not in the dataset.
+# the body is registered (add_embodiment), not in the dataset. anchor_camera_1 is not a wrist
+# camera, but Dream's docs do not say whether a fine-tune matches roles to the base model's
+# camera slots by name or by order: under the base model's own names, in its own order, it
+# reuses a pretrained slot either way, where a new name might get none.
 FINETUNE_VIDEO = {
     "overhead": "observation.images.anchor_camera_0",
+    "wrist_l": "observation.images.anchor_camera_1",
     "wrist_r": "observation.images.gripper_camera",
-    "side": "observation.images.anchor_camera_1",
 }
 FINETUNE_EMBODIMENT = {
     "state": EEF_SPANS,

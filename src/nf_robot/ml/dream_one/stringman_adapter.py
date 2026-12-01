@@ -16,7 +16,7 @@ and the policy is told robot "other_embodiment", so the model answers hand poses
 
 With a fine-tune of Stringman (a checkpoint "dream-1-ft:..."), the observation is the fine-tuning
 body's (stringman_kinematics.FINETUNE_EMBODIMENT): the six end-effector parts, and three real
-cameras, overhead, wrist_r and side (anchor_camera_1).
+cameras, overhead (anchor_camera_0), wrist_l (anchor_camera_1) and wrist_r (gripper_camera).
 
 Either way the reply's per_key holds 48 rows of action.right_eef_xyz, action.right_eef_rot6 and
 action.right_grip: absolute TCP targets in the base frame. StringmanIK follows them with a
