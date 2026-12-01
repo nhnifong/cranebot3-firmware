@@ -48,6 +48,8 @@ CONTACT_PRESSURE = 0.2     # finger_pressure above which the fingers are holding
 
 # --- Playback and control ---
 ROW_HZ = 20                # rows played per second, as Dream's own loop plays them
+# A gap with no row played longer than this (an outage, not the hold between slow calls) ramps in again
+RESUME_AFTER_S = 8.0
 CAMERA_SIZE = (320, 176)   # width x height the model sees
 GRIPPER_FEED, ANCHOR_0_FEED, ANCHOR_1_FEED = 0, 1, 2
 STALE_FRAME_S = 0.25       # hold when a camera's newest frame is older than this
@@ -345,11 +347,14 @@ def run_episode(client, dream, stringman: StringmanDream, prompt, seconds):
     plan = None  # (t_obs, rows, the row it took over at)
     retry_at = 0.0
     errors_in_a_row = 0
-    session_start = time.monotonic()
-    end = time.monotonic() + seconds
+    # Both clocks start at the first chunk, not at launch: a model starting cold answers
+    # pool_warming for up to an hour, and that wait should neither use up the episode nor the ramp.
+    session_start = None
+    end = None
     next_tick = time.monotonic()
     last_print = 0.0
-    while time.monotonic() < end:
+    last_row_at = 0.0  # when a row was last played
+    while end is None or time.monotonic() < end:
         fresh = stringman.frames_fresh()
         if fresh:
             client.set_observation(*stringman.observe(prompt))
@@ -359,6 +364,17 @@ def run_episode(client, dream, stringman: StringmanDream, prompt, seconds):
         if isinstance(result, tuple):
             t_obs, rows = result
             plan, errors_in_a_row = (t_obs, rows, int((now - t_obs) / row_s)), 0
+            timing = client.last_timing or {}
+            late = plan[2] >= len(rows[0])
+            print(f"chunk: round trip {now - t_obs:.2f} s (model {timing.get('serve_infer_ms')} ms, "
+                  f"network {timing.get('network_ms')} ms, up {timing.get('up_mbps')} Mbps), "
+                  f"starts at row {plan[2]} of {len(rows[0])}" + (": all past, skipped" if late else ""))
+            if end is None:
+                print("first chunk: the episode starts now")
+                session_start, end = now, now + seconds
+            elif now - last_row_at > RESUME_AFTER_S:
+                print(f"no row played for {now - last_row_at:.0f} s: ramping in again")
+                session_start = now
         elif isinstance(result, dream.DreamSessionExpired):
             plan, session_start = None, now  # drop the rows, ask again, ramp in
         elif isinstance(result, (dream.DreamServerError, dream.DreamTimeout, dream.DreamProtocolError)) and \
@@ -390,6 +406,7 @@ def run_episode(client, dream, stringman: StringmanDream, prompt, seconds):
             cap = RAMP_START_SPEED + ramp * (MAX_SPEED - RAMP_START_SPEED)
             move = stringman.ik.follow(stringman.state(), xyz, rot6, grip, next_xyz, max_speed=cap)
             stringman.send(move)
+            last_row_at = now
             if now - last_print > 1.0:
                 last_print = now
                 tag = "" if stringman.live else "(dry run, not sent) "
@@ -405,7 +422,25 @@ def run_episode(client, dream, stringman: StringmanDream, prompt, seconds):
     planner.wait()
 
 
+def log_round_trip(out, trip):
+    """One line per get_action(), from the hook DebugView also uses: when it was sent, its timing,
+    and the error Dream raised or returned, if any. Runs on the planner's thread; keep it short."""
+    sent = time.strftime("%H:%M:%S", time.localtime(trip.sent_s)) + f".{int(trip.sent_s % 1 * 1000):03d}"
+    t = trip.timing or {}
+    timing = (f"rtt {t.get('rtt_ms')} ms, model {t.get('serve_infer_ms')} ms, network {t.get('network_ms')} ms, "
+              f"up {t.get('up_mbps')} Mbps") if t else "no timing"
+    e = trip.error
+    if e is None:
+        result = "ok"
+    else:
+        result = f"ERROR {type(e).__name__} code={getattr(e, 'code', None)} reason={getattr(e, 'reason', None)}: {e}"
+    out.write(f"{sent}  {timing}  {result}\n")
+    for line in trip.trained:
+        out.write(f"{sent}  not as trained: {line}\n")
+
+
 def main():
+    global ROW_HZ
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--uri", required=True, help="the observer's websocket, as the LeRobot scripts take it")
     parser.add_argument("--prompt", required=True, help="the task, naming only the right arm")
@@ -416,9 +451,16 @@ def main():
                         help="index in the anchor poses of the anchor carrying anchor_camera_0")
     parser.add_argument("--max-z", type=float, default=DEFAULT_MAX_Z, help="highest gripper pose z sent, metres")
     parser.add_argument("--remote-stream-token", default=None)
+    parser.add_argument("--row-hz", type=float, default=ROW_HZ,
+                        help="rows played per second; a 48-row chunk lasts 48/row-hz s, which must outlast "
+                             "the round trip or every row is past when it lands")
+    parser.add_argument("--trip-log", default="dream_round_trips.log",
+                        help="text file getting one line per call to Dream: its time, timing, and any error")
     parser.add_argument("--live", action="store_true",
                         help="send the moves to Stringman; without it nothing moves")
     args = parser.parse_args()
+
+    ROW_HZ = args.row_hz  # read by run_episode, the IK's feed-forward and the policy's pacing
 
     import dream
 
@@ -436,6 +478,9 @@ def main():
             client.policy(config)
             view = dream.DebugView(client)
             print("what the model sees:", view.url)
+            trip_log = open(args.trip_log, "a", buffering=1)  # line-buffered: tail -f shows each call as it ends
+            client.on_round_trip(lambda trip: log_round_trip(trip_log, trip))
+            print("every call to Dream, in order:", args.trip_log)
             if not args.live:
                 print("dry run: nothing is sent to Stringman (add --live once the page has been checked)")
             client.reset_episode()
