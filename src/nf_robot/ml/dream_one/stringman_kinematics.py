@@ -18,8 +18,10 @@ Frames:
 import math
 from dataclasses import dataclass
 
-import cv2
 import numpy as np
+
+# Kept to numpy at import, so the Dream upload can read FINETUNE_EMBODIMENT from a venv of its own:
+# Dream's dataset tools need av>=17, which lerobot's pin (av<16) keeps out of the repo's venv.
 
 # --- The tool center point, measured on the arp gripper and confirmed by its owner, 2026-11-30 ---
 # Metres from gripper_pose.position (the gripper origin, the bottom of the pole) straight down
@@ -97,6 +99,7 @@ class BaseFrame:
         @param anchor_pose (rotvec, position) of the anchor carrying anchor_camera_0, as the
             observer's AnchorPoses telemetry and the datasets' anchor_poses feature hold it.
         """
+        import cv2
         from nf_robot.common.pose_functions import arp_anchor_camera_pose
         # The default tilt: datasets do not all record it, and it pitches the camera without
         # turning its heading.
