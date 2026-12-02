@@ -6,11 +6,11 @@ import argparse
 import random
 import statistics
 import time
-import socket
 import subprocess
 from damiao_motor import DaMiaoController
 from math import pi, sqrt
 
+from nf_robot.qa.camera_test import run_camera_test
 from nf_robot.qa.set_hostname import set_component_hostname
 from nf_robot.robot import server_conf
 from nf_robot.common.definitions import winding_lengths
@@ -83,9 +83,11 @@ def scan_motors(controller, motor_type=MOTOR_TYPE, ids=MOTOR_ID_SCAN_RANGE, dura
     return found
 
 
-def configure_one_motor(controller, label, target_motor_id, target_feedback_id, motor_type=MOTOR_TYPE, attempts=3):
+def configure_one_motor(controller, label, target_motor_id, target_feedback_id, motor_type=MOTOR_TYPE, attempts=3,
+                        found=None):
     """
-    Prompt for a single motor to be connected, then write its feedback_id (MST_ID)
+    Prompt for a single motor to be connected, unless found (a scan_motors result)
+    already shows exactly one motor, then write its feedback_id (MST_ID)
     and motor_id (ESC_ID) to the requested targets, verifying the writes actually
     persisted to flash. Returns True if the motor_id (ESC_ID) was changed.
 
@@ -106,15 +108,17 @@ def configure_one_motor(controller, label, target_motor_id, target_feedback_id, 
 
     # Wait until exactly one motor is on the bus.
     while True:
-        input(f"Plug in ONLY the {label} motor, then press Enter...")
-        found = scan_motors(controller, motor_type=motor_type)
-        if len(found) == 0:
-            print("  No motor detected, check the connection and try again.")
-        elif len(found) > 1:
-            print(f"  Found more than one motor ({sorted(found)}). Unplug the other motor and try again.")
-        else:
+        if found is None:
+            input(f"Plug in ONLY the {label} motor, then press Enter...")
+            found = scan_motors(controller, motor_type=motor_type)
+        if len(found) == 1:
             current_motor_id, current_feedback_id = next(iter(found.items()))
             break
+        if len(found) == 0:
+            print("  No motor detected.")
+        else:
+            print(f"  Found more than one motor ({sorted(found)}).")
+        found = None
 
     if current_motor_id == target_motor_id and current_feedback_id == target_feedback_id:
         print(f"  {label} motor already has motor_id={target_motor_id}, feedback_id={target_feedback_id}.")
@@ -245,26 +249,40 @@ def ensure_motor_ids(controller, motor_type=MOTOR_TYPE, targets=ANCHOR_MOTOR_TAR
     lower_motor_id, lower_feedback_id = targets_by_label["lower"]
 
     print("Scanning for connected motors...")
-    if scan_motors(controller, motor_type=motor_type) == expected:
+    found = scan_motors(controller, motor_type=motor_type)
+    if found == expected:
         print("Motor IDs already correct.")
         return
 
     print("Motor IDs need to be configured.")
 
-    # Configure the upper motor by itself, moving it off the factory id 1 to id 2.
-    # Its return value (whether ESC_ID changed) is deliberately unused: both id
-    # registers take effect the instant they are written, so nothing below needs a
-    # power cycle to apply them.
-    configure_one_motor(
-        controller, "upper", upper_motor_id, upper_feedback_id, motor_type=motor_type)
+    if found.get(upper_motor_id) == upper_feedback_id:
+        print(f"  upper motor already has motor_id={upper_motor_id}, feedback_id={upper_feedback_id}.")
+    else:
+        # Two motors on the same id answer as one, so a lone motor on the lower motor's id
+        # could really be both. Configuring that as the upper would move both off it.
+        if len(found) == 1 and lower_motor_id in found:
+            if input(f"  One motor found on motor_id={lower_motor_id}. "
+                     "Is ONLY the upper motor plugged in? y/n").strip().lower() != 'y':
+                found = None
+        elif len(found) == 1:
+            print("  Only one motor is connected, configuring it as the upper motor.")
+        # Configure the upper motor by itself, moving it off the factory id 1 to id 2.
+        # Its return value (whether ESC_ID changed) is deliberately unused: both id
+        # registers take effect the instant they are written, so nothing below needs a
+        # power cycle to apply them.
+        configure_one_motor(
+            controller, "upper", upper_motor_id, upper_feedback_id, motor_type=motor_type, found=found)
+        time.sleep(0.5)
+        found = scan_motors(controller, motor_type=motor_type)
 
-    # On hats with the motor power MOSFET, hot plugging the lower motor browns out the pi,
-    # so cut motor power while it is plugged in.
-    time.sleep(0.5)
-    set_motor_power(False)
-    input("Plug in both motors, then press Enter...")
-    set_motor_power(True)
-    time.sleep(0.5)
+    if lower_motor_id not in found:
+        # On hats with the motor power MOSFET, hot plugging the lower motor browns out the pi,
+        # so cut motor power while it is plugged in.
+        set_motor_power(False)
+        input("Plug in both motors, then press Enter...")
+        set_motor_power(True)
+        time.sleep(0.5)
 
     # With the upper motor now on id 2, the lower motor is the only one still on the
     # factory id 1, so set its feedback_id in place without unplugging anything.
@@ -275,8 +293,7 @@ def ensure_motor_ids(controller, motor_type=MOTOR_TYPE, targets=ANCHOR_MOTOR_TAR
     configure_feedback_in_place(
         controller, "lower", lower_motor_id, lower_feedback_id, motor_type=motor_type)
 
-
-    input("On boards without the mosfet, Unplug and re-plug the upper motor to power cycle it. then press Enter...")
+    # This now assumes we are running on a board with the motor power mosfet.
     power_cycle_motors()
 
     # This re-reads live registers, i.e. RAM, so it confirms the ids are in effect but
@@ -503,30 +520,6 @@ def measure_hold_torques(motors):
     return results
 
 
-def test_camera():
-    print('Starting Camera...')
-
-    stream_command = """
-    /usr/bin/rpicam-vid -t 0 -n \
-      --width=1920 --height=1080 \
-      -o tcp://0.0.0.0:8888?listen=1&tcp_nodelay=1 \
-      --codec libav \
-      --libav-format mpegts \
-      --autofocus-mode continuous \
-      --bitrate 2000kbps
-    """.split()
-
-    # get my ip address
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.connect(("8.8.8.8", 80))
-    addr = s.getsockname()[0]
-    s.close()
-    print('Please run the following on your host machine and confirm good video, then close the video window by pressing q.')
-    print(f'========\n\nffplay -fast -fflags nobuffer -flags low_delay "tcp://{addr}:8888"\n\n========')
-
-    subprocess.run(stream_command)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--winding', choices=server_conf.WINDINGS, default=server_conf.WINDING_DEFAULT,
@@ -613,7 +606,7 @@ def main():
             print(f"Recorded spool friction for motor(s) {sorted(holds)} in {server_conf.CONF_PATH}.")
 
     if input("Do you want to run the camera test? y/n").strip().lower() == 'y':
-        test_camera()
+        run_camera_test()
 
 
 if __name__ == "__main__":
