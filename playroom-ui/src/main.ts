@@ -11,6 +11,7 @@ import { FloorProjection } from './objects/floor_projection.ts';
 import { DynamicRoom } from './objects/dynamic_room.ts'
 import { ZoneOverlay } from './objects/zones.ts';
 import { ZoneEditor } from './objects/zone_editor.ts';
+import { ZoneList } from './ui/zone_list.ts';
 import { SightingsManager } from './objects/sightings_manager.ts'
 import { VideoFeed } from './ui/video_feed.ts'
 import { GamepadController } from './ui/gamepad.ts'
@@ -157,9 +158,12 @@ const zoneEditor = new ZoneEditor({
   onCommit: (zones) => sendControl([nf.control.ControlItem.create({ setZones: { zones } })]),
   onActiveChange: (active) => {
     document.getElementById('toggle-edit-zones-indicator')?.classList.toggle('status-offline', !active);
+    zoneList.setVisible(active);
     if (active) clearHover();
   },
+  onZonesChange: (zones) => zoneList.update(zones),
 });
+const zoneList = new ZoneList(zoneEditor);
 
 // Input handler
 const gamepad = new GamepadController();

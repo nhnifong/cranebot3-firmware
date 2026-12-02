@@ -1,10 +1,16 @@
 # Writing keep out and keep in zones
 
-This is for agents (and people) adding zones to a Stringman robot's config. There is no
-UI for creating zones. You write them into the config JSON by hand; the UI then draws
-any that are present (keep out in red, keep in in green, each labeled with its name).
+This is for agents (and people) adding zones to a Stringman robot's config. Zones can be
+written into the config JSON by hand or made in the UI, which draws any that are present
+(keep out in red, keep in in green, each labeled with its name).
 
-Existing zones can be resized in the UI. Turn on **Edit zones** in the menu, hover a face
+Turn on **Edit zones** in the menu and the left panel lists the zones in place of the
+targets. Its buttons add a keep out or keep in box or circle under the point the 3D view
+orbits (keep out: 0.5 m wide and tall, standing on the floor; keep in: 1 m wide, no height
+limits). Each row's ✗ deletes that zone, and double clicking a name renames it. Its eye
+shows or hides the zone in the 3D view, also outside zone editing. Every zone starts
+hidden each time the page opens, apart from new ones, which start shown. The robot
+enforces zones whether they are shown or not. Hover a face
 of a zone to highlight it, and drag it along its normal: the top and bottom change `zMax`
 and `zMin`, a side of a polygon moves that edge (its neighbors keep their directions),
 and the side of a circle changes its radius. A bottom dragged within 2 cm of the floor

@@ -698,6 +698,80 @@ h2 {
 }
 .task-delete:hover { background-color: rgba(200, 50, 50, 0.15); color: #d00; }
 
+/* ============================================================
+   LEFT PANEL: ZONE LIST, in place of the targets while editing zones
+   ============================================================ */
+#zone-panel { display: none; }
+#panel-left.zone-editing > :not(#zone-panel) { display: none; }
+#panel-left.zone-editing > #zone-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.zone-add-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.zone-add-row .header-back-btn { padding: 4px 10px; }
+.zone-add-label {
+  flex: 1 1 auto;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--panel-text);
+  padding-left: 8px;
+  border-left: 4px solid;
+}
+
+/* the same reds and greens the 3D view draws zones in */
+.zone-keep-out { border-left-color: #e5484d; }
+.zone-keep-in  { border-left-color: #30a46c; }
+
+#zone-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  min-height: 0;
+  margin-top: 4px;
+}
+
+.zone-item { cursor: default; }
+.zone-item .task-text-span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  min-width: 0;
+}
+.zone-name { font-weight: bold; cursor: text; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zone-detail { color: var(--panel-text-dim); font-size: 0.75rem; }
+.zone-item .zone-delete,
+.zone-item .zone-visibility { display: flex; }
+.zone-item .zone-visibility:hover { background-color: rgba(127, 127, 127, 0.15); color: var(--panel-text); }
+.zone-item .task-text-span { flex: 1 1 auto; }
+.zone-hidden .task-text-span { opacity: 0.45; }
+.zone-name-input {
+  font: inherit;
+  font-weight: bold;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 1px 4px;
+}
+
+.zone-list-empty, .zone-help {
+  color: var(--panel-text-dim);
+  font-size: 0.8rem;
+  padding: 6px 2px;
+}
+.zone-help {
+  flex: 0 0 auto;
+  border-top: 2px solid var(--panel-rule);
+  margin-top: 8px;
+  padding-top: 8px;
+}
+
 .task-text-span { margin: 8px 10px; }
 
 /* Target status — color shown via the left accent border. */

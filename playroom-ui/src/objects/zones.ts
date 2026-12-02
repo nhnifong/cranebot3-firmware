@@ -39,6 +39,8 @@ export class ZoneOverlay {
   private labelPoints: [string, THREE.Vector3][] = [];
   private zoneList: nf.common.IZone[] = [];
   private fillMeshes: THREE.Mesh[] = [];
+  // names of zones drawn. Every zone starts hidden each time the page opens.
+  private shownNames = new Set<string>();
 
   constructor(scene: THREE.Scene) {
     this.root.name = 'zones';
@@ -60,6 +62,7 @@ export class ZoneOverlay {
     this.fillMeshes = [];
 
     zones.forEach((zone, index) => {
+      if (this.isHidden(zone)) return;
       const shape = outline(zone);
       if (!shape) return;
       const zMin = zoneBottom(zone);
@@ -97,7 +100,19 @@ export class ZoneOverlay {
     });
   }
 
-  /** The zones as last drawn, in order. */
+  public isHidden(zone: nf.common.IZone): boolean {
+    return !this.shownNames.has(zone.name ?? '');
+  }
+
+  /** Hide or show every zone with this name, now and in later zone lists. */
+  public setHidden(name: string, hidden: boolean) {
+    if (hidden !== this.shownNames.has(name)) return;
+    if (hidden) this.shownNames.delete(name);
+    else this.shownNames.add(name);
+    this.setZones(this.zoneList);
+  }
+
+  /** The zones as last drawn, in order, hidden ones included. */
   public zones(): nf.common.IZone[] {
     return this.zoneList;
   }

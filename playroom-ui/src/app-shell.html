@@ -197,6 +197,24 @@
             </div>
           </div>
         </div>
+        <!-- Shown in place of the targets while zones are being edited -->
+        <div id="zone-panel">
+          <div class="panel-header-row">
+            <h2>Zones</h2>
+          </div>
+          <div class="zone-add-row">
+            <span class="zone-add-label zone-keep-out">Keep out</span>
+            <button class="header-back-btn" data-add-zone="out box" title="Add a keep out box under the center of the 3D view.">+ Box</button>
+            <button class="header-back-btn" data-add-zone="out circle" title="Add a keep out circle under the center of the 3D view.">+ Circle</button>
+          </div>
+          <div class="zone-add-row">
+            <span class="zone-add-label zone-keep-in">Keep in</span>
+            <button class="header-back-btn" data-add-zone="in box" title="Add a keep in box under the center of the 3D view.">+ Box</button>
+            <button class="header-back-btn" data-add-zone="in circle" title="Add a keep in circle under the center of the 3D view.">+ Circle</button>
+          </div>
+          <div id="zone-list"></div>
+          <div class="zone-help">Drag a face of a zone in the 3D view to resize it. Escape stops editing.</div>
+        </div>
       </aside>
 
       <!-- Right Panel: Video Feeds -->
