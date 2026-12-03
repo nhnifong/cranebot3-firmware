@@ -40,7 +40,7 @@ Most sessions are some version of "put the things on the floor into containers".
 2. **Look** with `get_images` (ortho plus the anchor cameras) to find the containers and the items.
 3. **Get a fix on every container with `findbasket` before picking anything up** (see "Getting a fix on drop points"). Ortho guesses are not accurate enough to drop into a container.
 4. **Set up `floorclean`**: one `cleandest` per container, at the fix converted to a gripper position, then `cleanadd` a job per item from the ortho.
-5. **Run `clean`** and follow it with `wait(until='event', snapshot='gripper')`, redirecting with `cleanto` only when a grasp got something unexpected. Keep the queue topped up.
+5. **Run `clean`** and follow it with `wait(until='event')`. Every grasp attempt sends a `grasp` report with a palm image (see "Checking every grasp"). Look at each one, redirect with `cleanto` when it got something unexpected, and abandon the carry with `cleanempty` when the hand is empty. Keep the queue topped up.
 
 The rest of this guide explains each piece. "Clearing a floor" has the lessons from long sessions.
 
@@ -94,6 +94,7 @@ Every result has an `outcome`, a `reason` and a plain-language `message`:
 - `progress` (the progress bar a maneuver drives)
 - `component` (connections coming and going)
 - `log` (every warning or error, and INFO logs from your own code)
+- `report` (what a maneuver sent you with `self.report(kind, image=..., **fields)`, such as floorclean's `grasp` report). A report's image follows the reply, after a line naming the event's `seq`; a reply carries the newest 6.
 
 Pass back `next_event_seq` to get only what is new.
 
@@ -190,9 +191,11 @@ run_verb('cleandest pit -1.5 -1.75 1.0 0.4')       # big target: opens on the fl
 run_verb('cleandest bin 0.66 -0.04 0.6')           # small target: centers, descends, then opens
 run_verb('cleanadd 0.2,0.3,pit -0.1,0.5,bin')      # queue jobs
 run_verb('clean')                                  # start; returns at once
-wait(until='event', timeout=60, snapshot='gripper')
-  -> a log event "HELD at [...] bound for pit ...", with the gripper image of what it got
+wait(until='event', timeout=60)
+  -> a report event: grasp 1, outcome 'held', next 'carrying to pit ...', pad, finger, reason,
+     followed by the palm image taken just after the grasp
 run_verb('cleanto bin')                            # only if the grasp got something else
+run_verb('cleanempty retry')                       # only if the image shows an empty hand
 ```
 
 | Verb | What it does |
@@ -201,17 +204,41 @@ run_verb('cleanto bin')                            # only if the grasp got somet
 | `cleandest NAME X Y Z [RADIUS] [WRIST]` | Sets a place to let go, as a gripper position (a `findbasket` fix minus `pole_offset`). Use `-` to skip the radius. A wrist angle turns the wrist first, to line long items up with a container. |
 | `cleanadd JOB ...` | Queues jobs, also during `clean`. A job is `x,y,dest[,tries,wander,hover,trust]`, with empty fields for the defaults (2 tries, 0.5 m wander, 0.55 m hover). |
 | `cleanto NAME` | Changes where the carried item goes, without stopping. |
+| `cleanempty [retry]` | The hand is empty: stops the carry, opens, and goes on to the next job. `retry` queues the job again. Refused once the item can no longer be redirected. |
 | `cleanclear`, `cleanshow` | Empties the queue, or shows it with the current job and destinations. |
 | `cleanstats` | Totals for jobs, grasp attempts and time per phase, and the path of the per-job log. |
 
 - **Order is chosen for you.** The next job is the one with the least travel from the gripper, through the item, to its container.
-- **Expect `wait(until='event')` to be how you follow it.** Pass the `next_event_seq` from the last reply as `since`, or an event that arrived between calls can be missed.
-- **Assume the grasp got what you queued.** It carries at once; look at the snapshot while it flies, and redirect only if it grabbed something unexpected.
+- **Follow it with `wait(until='event')`.** Each grasp report comes as an event. Pass the `next_event_seq` from the last reply as `since`, or an event that arrived between calls can be missed.
+- **It carries at once; look at the snapshot while it flies.** Redirect only if it grabbed something unexpected.
 - **Redirect fast, or not at all, on short carries.** A carry can take only a few seconds, and an agent turn takes 4-15 s. `cleanto` is refused once the gripper has started down over a small target, and the redirect is lost if the item has been released. Set the likely destination in the job to begin with.
 - **Check redirects with a script.** `run_verb` does not return a non-motion verb's value, so `cleanto` gives no sign of whether it was accepted. Read the maneuver's state from `run_script(motion=False)`.
 - **Near an on-the-fly target, don't let the servo choose.** Items grabbed beside the ball pit landed in it before a redirect could arrive (a booklet, a fabric item, a toy phone). Near the pit, queue only what is clearly a ball, with a wander of about 0.25 and a lower hover. Don't queue items against the rim either: the gripper can grab the rim and tip the pit over.
 - **Flag thin items `trust`.** A rubber glove or a sock can close the fingers past the "closed on nothing" check. `trust` keeps the hold, at the cost of sometimes carrying nothing, so look at the image.
 - **Coordinates are starting points.** A grasp often gets a neighbor within `wander`, so refresh the queue from a new ortho view as it empties, and clear jobs whose items have gone. A miss costs 15-60 s.
+
+### Checking every grasp
+
+Look at what every grasp got, not only the ones that seem suspicious. A grasp can report a hold with nothing in it, pick up two items where you queued one, or get a neighbor of a different type. In one sorting run, the first grasp was a false hold and the second picked up two markers, and neither was noticed until the user asked. Keep a tally per grasp (job, what the image shows, where it went) so the counts per destination stay right, and re-survey when a grasp takes an item other than its job's, since that job's coordinates are now stale.
+
+After every grasp attempt, held or not, floorclean sends a `report` event with `report: 'grasp'` and the palm image taken just after it:
+
+| Field | Meaning |
+|---|---|
+| `grasp` | Counts the reports, to keep your tally against. |
+| `outcome` | `held` (now carrying), `missed`, or `rejected as empty` (fingers shut on low pad pressure; not checked for `trust` jobs). |
+| `next` | What the robot is doing now: carrying to a destination, trying the job again, or giving up on it. |
+| `job`, `dest`, `attempt`, `tries` | The job, where a held item is going, and which attempt this was. |
+| `pad_voltage`, `finger_angle`, `target_force` | Pad pressure held, finger angle (90 closed), and the grip force the fingers were told to hold. |
+| `reason`, `evidence`, `servo_attempts` | Why the visual servo's last approach ended, what its grip tests found, and how many approaches it made. |
+
+The robot doesn't wait for you: a held item is already on its way. Look at the image and decide:
+
+- **Got what the job expected:** do nothing.
+- **Got something else, or two items of another type:** `cleanto` the right destination at once.
+- **Empty hand:** `cleanempty retry` to queue the job again, or `cleanempty` if the item has gone. The fingers open where the gripper is, so if the image is ambiguous, let the carry finish instead.
+
+The reply's `next_event_seq` goes in the next `wait` as `since`. A report's image is taken after the servo lifts, so a small item can be hidden by the fingers; judge it with the pad voltage too.
 
 Measured on one cluttered playroom: about 66 items in 45 minutes, a median cycle of 26 s into a ball pit and 32 s into a bin, with 56% of the time spent in the grasp.
 

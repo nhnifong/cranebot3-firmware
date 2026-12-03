@@ -457,6 +457,8 @@ class VisualServo:
     def __init__(self, observer):
         self.ob = observer
         self.model = None
+        # How the last grasp ended: dict(held, reason, evidence, attempts), or None before one
+        self.last_grasp = None
         # Not saved: every run of the observer starts on the default.
         self.profile_name = DEFAULT_GRASP_PROFILE
         self.profile = GRASP_PROFILES[DEFAULT_GRASP_PROFILE]
@@ -898,7 +900,8 @@ class VisualServo:
 
     async def _grasp(self, attempts, max_wander_m=None):
         """Try to pick up whatever the model sees below, up to `attempts` times."""
-        tried, held, evidence = 0, False, 'no attempt made'
+        tried, held, evidence, reason = 0, False, 'no attempt made', 'no attempt made'
+        self.last_grasp = None
         origin_xy = np.array(self.ob.pe.gant_pos[:2], dtype=float)
         while not held and tried < attempts and self.ob.run_command_loop:
             tried += 1
@@ -960,9 +963,11 @@ class VisualServo:
 
             # Held, by the approach, the close, or the test lift.
             await self._lift()
+            self.last_grasp = dict(held=True, reason=reason, evidence=evidence, attempts=tried)
             return True
 
         logger.info(f'Gave up on visual servo grasp after {tried} attempt(s): {evidence}')
+        self.last_grasp = dict(held=False, reason=reason, evidence=evidence, attempts=tried)
         return False
 
     async def _approach(self, origin_xy=None, max_wander_m=None):

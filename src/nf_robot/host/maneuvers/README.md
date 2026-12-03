@@ -198,6 +198,7 @@ Built-in maneuvers are `parking`, `drop_point`, `lerobot`, `pick_and_place`, `pl
 | `on_over_tension(tensions)` | While your motion task runs under `OverTension.NOTIFY` and a line goes over the safe limit. `tensions` is a (4,) array in newtons. |
 | `on_motion_task_done(result)` | Whenever any motion task ends or is refused, yours or not. `result` is a `MotionResult`. |
 | `on_safety_event(kind, message)` | When a safety monitor acts: `kind` is `'over_tension'` or `'marker'`, `message` a sentence for a person. Comes whether or not a task was running or aborted. |
+| `on_agent_report(source, kind, image, fields)` | When a maneuver sends a report with `report()`. The MCP bridge turns it into a `report` event. |
 | `on_component_connected(kind, anchor_num=None)` | A component's websocket came up. `kind` is `'gripper'` or `'anchor'`. |
 | `on_component_disconnected(kind, anchor_num=None)` | A component's websocket that was up went down. |
 
@@ -210,6 +211,7 @@ Built-in maneuvers are `parking`, `drop_point`, `lerobot`, `pick_and_place`, `pl
 | `velocity_key(sub='')` | `'maneuver:<name>[:<sub>]'`, a `move_direction_speed` source key of your own. |
 | `progress(percent, action)` / `finish(action='')` | Operation progress in the UI under `title`. `finish` sends 100%. |
 | `notify(message)` | A popup. |
+| `report(kind, image=None, **fields)` | A report for an agent watching through MCP: a `report` event with JSON-able fields and an optional RGB image. |
 | `await ask(message, buttons=None, timeout=None)` | A popup with buttons. Returns the index of the button pressed, or `None` on timeout. |
 | `spawn(coro, name=None)` | Runs a background task that is cancelled when the observer shuts down. |
 | `await run_in_thread(fn, *args)` | Runs `fn(*args)` in a worker thread. |

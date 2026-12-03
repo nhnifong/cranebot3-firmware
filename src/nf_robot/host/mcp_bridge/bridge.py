@@ -49,6 +49,9 @@ MOVE_FRAMES = ('room', 'gripper', 'anchor0', 'anchor1', 'anchor2', 'anchor3')
 HANDLER_WAIT_S = 10.0
 EVENT_HISTORY = 1000
 MAX_ERROR_CHARS = 6000
+# images a reply attaches from report events, the newest ones, and their size
+MAX_REPORT_IMAGES = 6
+REPORT_IMAGE_PX = 512
 # a crop is enlarged toward max_px by at most this much; past it the pixels are only blur
 MAX_CROP_ENLARGE = 4.0
 
@@ -234,6 +237,11 @@ class McpBridge(Maneuver):
     def on_safety_event(self, kind, message):
         self.add_event('safety', safety_kind=kind, message=message)
 
+    def on_agent_report(self, source, kind, image, fields):
+        jpeg = _jpeg(image, REPORT_IMAGE_PX) if image is not None else None
+        self.add_event('report', source=source, report=kind, has_image=jpeg is not None,
+                       _image=jpeg, **_jsonable(fields))
+
     # -- events ---------------------------------------------------------------------
 
     def add_event(self, kind, **fields):
@@ -241,6 +249,16 @@ class McpBridge(Maneuver):
         with self._events_lock:
             self._seq += 1
             self._events.append(dict(seq=self._seq, time=round(time.time(), 3), kind=kind, **fields))
+
+    @staticmethod
+    def split_images(events):
+        """(events without their image bytes, [(seq, jpeg)] of the newest MAX_REPORT_IMAGES)."""
+        clean, images = [], []
+        for e in events:
+            if e.get('_image') is not None:
+                images.append((e['seq'], e['_image']))
+            clean.append({k: v for k, v in e.items() if k != '_image'})
+        return clean, images[-MAX_REPORT_IMAGES:]
 
     def events_since(self, since, limit=200):
         with self._events_lock:
@@ -441,6 +459,7 @@ class McpBridge(Maneuver):
             # the done callback runs one loop turn after the task finishes
             await asyncio.sleep(0.05)
         events, seq, dropped = self.events_since(start_seq)
+        events, images = self.split_images(events)
         state = self.state()
         report = dict(
             satisfied=satisfied if until != 'seconds' else True,
@@ -453,7 +472,7 @@ class McpBridge(Maneuver):
         )
         if dropped:
             report['note'] = 'older events were dropped from the history'
-        return report
+        return report, images
 
     # -- docs -----------------------------------------------------------------------
 
@@ -525,6 +544,15 @@ class McpBridge(Maneuver):
 
         def image(rgb, max_px, max_enlarge=1.0):
             return Image(data=_jpeg(rgb, max_px, max_enlarge=max_enlarge), format='jpeg')
+
+        def with_report_images(reply, images):
+            """reply alone, or followed by each report image after a line naming its event."""
+            if not images:
+                return reply
+            out = [reply]
+            for seq, jpeg in images:
+                out += [f'image of report event {seq}:', Image(data=jpeg, format='jpeg')]
+            return out
 
         @tool
         def guide() -> str:
@@ -650,9 +678,13 @@ class McpBridge(Maneuver):
             """Events after sequence number `since`: motion_result (how each motion task
             ended, with a message, reason and any traceback), safety (over tension, marker
             faults), popup, progress, component (connections) and log (warnings, and INFO from
-            agent code). Pass back next_event_seq to get only newer ones."""
+            agent code). Also report: what a maneuver sent the agent, such as floorclean's
+            grasp report after every grasp, with its image attached (the newest few, each
+            labelled by the seq of its event). Pass back next_event_seq to get only newer ones."""
             events, seq, dropped = bridge.events_since(since, max(1, min(limit, 1000)))
-            return dict(events=events, next_event_seq=seq, older_events_dropped=dropped)
+            events, images = bridge.split_images(events)
+            reply = dict(events=events, next_event_seq=seq, older_events_dropped=dropped)
+            return with_report_images(reply, images)
 
         @tool
         async def wait(until: str = 'motion_done', timeout: float = 30.0, since: int | None = None,
@@ -665,14 +697,17 @@ class McpBridge(Maneuver):
             once the wait is over."""
             if until not in ('motion_done', 'event', 'seconds'):
                 raise ValueError("until must be 'motion_done', 'event' or 'seconds'")
-            report = await bridge.wait(until, timeout, since)
+            report, images = await bridge.wait(until, timeout, since)
+            reply = with_report_images(report, images)
             if snapshot:
                 try:
                     _, frame = await bridge.capture(snapshot, fresh=True)
-                    return [report, await asyncio.to_thread(image, frame, 512)]
+                    snap = await asyncio.to_thread(image, frame, 512)
+                    return (reply if isinstance(reply, list) else [reply]) + [
+                        f'snapshot from {snapshot} now:', snap]
                 except Exception as e:
                     report['snapshot_error'] = str(e)
-            return report
+            return reply
 
         @tool
         def capabilities() -> dict:

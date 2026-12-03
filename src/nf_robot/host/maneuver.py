@@ -196,6 +196,10 @@ class Maneuver:
     def on_motion_task_done(self, result):
         """Any motion task ended or was refused, whoever owned it. result is a MotionResult."""
 
+    def on_agent_report(self, source, kind, image, fields):
+        """A maneuver named `source` reported something for an agent watching the robot,
+        with ob.report_to_agent. image is an RGB frame or None."""
+
     def on_safety_event(self, kind, message):
         """A safety monitor acted. kind is 'over_tension' or 'marker'. Comes whether or not
         a motion task was running; one that was aborted also gets its MotionResult."""
@@ -250,6 +254,11 @@ class Maneuver:
 
     def finish(self, action=''):
         self.progress(100.0, action)
+
+    def report(self, kind, image=None, **fields):
+        """Send an agent watching the robot a report from this maneuver, with an optional
+        RGB image. It arrives as an event in the MCP bridge's wait and get_events."""
+        self.ob.report_to_agent(self.name, kind, image=image, **fields)
 
     def notify(self, message):
         self.ob.send_ui(pop_message=telemetry.Popup(message=message))

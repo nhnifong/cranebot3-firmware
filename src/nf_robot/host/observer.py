@@ -6291,7 +6291,9 @@ class AsyncObserver:
 
         max_wander_m keeps the visual servo within that horizontal distance of where the
         gantry started, so it cannot chase something further off (None for no limit, and by
-        default the limit of the current grasp profile); a lerobot grasp ignores it."""
+        default the limit of the current grasp profile); a lerobot grasp ignores it.
+        last_grasp() says how it ended."""
+        self.servo.last_grasp = None
         lerobot = self.maneuvers.get('lerobot')
         if lerobot is not None and lerobot.use_for_grasp:
             # A lerobot session may be driving from our own subprocess or connected
@@ -6304,11 +6306,30 @@ class AsyncObserver:
             logger.warning('--lerobot_grasp is set but no session answered; servoing instead')
         if not await self.servo.ensure_model():
             logger.warning('No visual servoing model loaded; cannot grasp')
+            self.servo.last_grasp = dict(held=False, reason='no visual servoing model',
+                                         evidence='', attempts=0)
             return False
         # the model steers from the palm camera, so a swinging gripper moves the target under
         # it between the frame it decided on and the descent it decided to make
         async with self.prefer_swing_cancellation():
             return await self.servo.run(mode=SERVO_MODE_GRASP, max_wander_m=max_wander_m)
+
+    def last_grasp(self):
+        """How the last grasp() ended: dict(held, reason, evidence, attempts), where reason is
+        why the final approach ended and evidence what the grip tests found. None if that
+        grasp was a lerobot one, or none has run."""
+        return self.servo.last_grasp
+
+    def report_to_agent(self, source, kind, image=None, **fields):
+        """Hand an agent watching the robot (the MCP bridge) a report: `kind` names it,
+        fields are JSON-able values, image an optional RGB frame to show with it. Does
+        nothing if no maneuver listens."""
+        for maneuver in list(self.maneuvers.values()):
+            try:
+                maneuver.on_agent_report(source, kind, image, fields)
+            except Exception:
+                logger.exception(f'{maneuver.name}.on_agent_report failed')
+
 
 def _dump_pending_tasks(loop) -> None:
     # Suspended coroutines aren't on any thread's stack, so list the pending
