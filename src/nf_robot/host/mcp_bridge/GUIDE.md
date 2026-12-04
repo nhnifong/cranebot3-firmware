@@ -16,7 +16,7 @@ This is a real machine in a real room, often a home. Read **Safety** before you 
 - **Don't answer popups for the user.** `answer_popup` exists so you can act on what the user tells you. A popup usually asks a person to confirm something physical, such as "are the cards on the floor?". Ask the user.
 - **The robot refuses to move while parked on its hook.** Ask the user before unparking (`run_command('UNPARK')`).
 - **Some commands are left to the person.** Shutdown and firmware updates are refused here. They are for the user to run from the UI.
-- **People and children may come into the work area.** Watch the frames for hands and feet, and stop when someone is reaching in. They are used to the robot, though, and it is fairly harmless and slow.
+- **People and children may come into the work area.** Watch the frames for hands and feet, and stop when someone is reaching in. They are used to the robot, though, and it is fairly harmless and slow. With the person locator on, the robot also dodges people on its own; see "When a person comes near: dodges".
 
 ## Coordinates and units
 
@@ -77,14 +77,18 @@ Every result has an `outcome`, a `reason` and a plain-language `message`:
 |---|---|---|---|
 | finished | | It ran to the end. `value` is what it returned. | |
 | failed | | It raised. `error` holds the traceback; lines in your own code show as `<agent_maneuvers.NAME>` or `<agent_scripts.script_N>`. | Fix the code and load it again. |
-| cancelled | stopped | `stop` or the UI's stop button. | If it wasn't you, a person stopped it. Ask why before retrying. |
+| cancelled | stopped | A stop. The message says whose: `the agent's stop tool` is you, `the stop button in the UI` is a person, and a power-off request or firmware update is the user doing maintenance. | If it wasn't you, a person stopped it. Ask why before retrying. |
 | cancelled | replaced | Another motion task started. | Normal if you started it. |
 | cancelled | tension | **Safety trip.** A line went over the safe tension. The motors were put into a damped mode for 1 s to relax it. | The move pulled against something, or went too far toward an edge or the floor. Look at an image and the line tensions, then try a gentler move. Don't just retry. |
 | cancelled | marker | **Safety trip.** The anchor cameras lost track of the gantry marker, or saw it in two places, during a task that needs it. | Tell the user. Something may be blocking the cameras. |
+| cancelled | derail | **Safety trip.** A spool looks like it lost its line: it was told to pay out and could not. The message names the anchor and spool. | Stop and tell the user. The line has to be re-seated by hand. Don't move. |
+| cancelled | disconnected | A component (anchor or gripper) dropped off the network. The message names it. | Watch for a `component` event saying it is back, and tell the user if it doesn't return. |
+| cancelled | shutdown | The observer process is exiting. | Your connection is about to go too. |
 | cancelled | removed | You unloaded or reloaded the maneuver that owned it. | |
+| cancelled | person | **Dodge.** Someone came near the gripper and the gantry was lifted out of the way. | See "When a person comes near: dodges". |
 | refused | parked | The robot is on its parking hook. | Ask the user about unparking. |
 
-`safety_trip` is true for `tension` and `marker`. Safety monitors also file `safety` events when they act, even when no task was running or the task ran on.
+`safety_trip` is true for `tension`, `marker` and `derail`. Safety monitors also file `safety` events when they act, even when no task was running or the task ran on.
 
 **`get_events(since)`** is the full log. It holds:
 
@@ -97,6 +101,34 @@ Every result has an `outcome`, a `reason` and a plain-language `message`:
 - `report` (what a maneuver sent you with `self.report(kind, image=..., **fields)`, such as floorclean's `grasp` report). A report's image follows the reply, after a line naming the event's `seq`; a reply carries the newest 6.
 
 Pass back `next_event_seq` to get only what is new.
+
+### When a person comes near: dodges
+
+While the person locator is on (the user turns it on in the UI), anyone who comes within 0.75 m of the gripper makes the robot **dodge**. It cancels whatever motion task is running, yours or a maneuver's, and lifts the gantry to 1.83 m (6 ft), or as high as the ceiling and keep out zones allow. It does not come back down or restart anything. That is left to you. **Expect this to happen now and then in a home.** It is not a fault.
+
+You see two things. The cancelled task's result has reason `person`, and just before it a `report` event of kind `dodge` gives the positions to go back to:
+
+```
+wait(until="motion_done", timeout=60)
+  -> {"motion_results": [{"name": "clean", "owner": "floorclean", "outcome": "cancelled",
+        "reason": "person", "safety_trip": false,
+        "message": "Clean was cancelled after 212.4 s because a person came within 0.61 m of the gripper and the gantry dodged upward from (0.42, -0.87, 0.95).", ...}],
+      "events": [{"seq": 1841, "kind": "report", "source": "dodge", "report": "dodge",
+        "cancelled_task": "clean", "cancelled_owner": "floorclean",
+        "gantry_start": [0.4213, -0.8731, 0.9502], "gripper_start": [0.4198, -0.8702, 0.4031],
+        "person_position": [0.9104, -0.5233, 0.0], "person_distance_m": 0.6083,
+        "dodge_gantry_z": 1.8288, "has_image": false, ...}],
+      "motion_task": {"name": "dodge", "owner": "dodge", "running_s": 0.1}, ...}
+```
+
+`cancelled_task` is null if nothing was running. The dodge is itself a motion task, still rising when your wait returns, so `wait(until="motion_done")` again before you move. Another dodge can follow while someone is still nearby. The watcher acts on each new sighting, at most about twice a second.
+
+What to do, unless the user has told you otherwise:
+
+1. **Look.** `get_images` with the anchor cameras and the ortho. Find the person and where they are relative to the gripper and to where you were working.
+2. **Wait for the area to clear.** `wait(until="seconds", timeout=10)` and look again until nobody is near `gripper_start`. The user may tell you to carry on with people present, or to stop and ask. Do what they said.
+3. **Go back.** `move_to(*gantry_start, frame="gantry")` returns to where the dodge started.
+4. **Restart what was cancelled.** Run the same verb or command again. A maneuver starts over from its beginning, not where it left off. Check `get_state` for whether the hand is holding something, because it may have been mid-carry. `floorclean` drops the job it was working on when cancelled, so `cleanadd` that item again (or `cleanempty` if the hand is empty).
 
 ## Seeing
 

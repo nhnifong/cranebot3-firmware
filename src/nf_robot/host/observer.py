@@ -1900,7 +1900,7 @@ class AsyncObserver:
             self.send_ui(pop_message=telemetry.Popup(message='No components are connected.'))
             return
         # nothing should be commanding motion into a component that is about to halt.
-        await self.stop_all()
+        await self.stop_all(detail='a request to power off every component')
         logger.info(f'requesting poweroff of {len(clients)} components: '
                     f'{", ".join(name for name, _ in clients)}')
         results = await asyncio.gather(*[
@@ -1923,7 +1923,7 @@ class AsyncObserver:
         The component latches its own poweroff, so asking twice is harmless.
         """
         # nothing should be commanding motion into a component that is about to halt.
-        await self.stop_all()
+        await self.stop_all(detail=f'a request to power off {name}')
         logger.info(f'requesting poweroff of {name}')
         try:
             # ten seconds to ensure green led is off. user cant see them.
@@ -1989,7 +1989,7 @@ class AsyncObserver:
         # betterproto Enums are IntEnums, comparable directly
         match cmd:
             case control.Command.STOP_ALL:
-                r = await self.stop_all()
+                r = await self.stop_all(detail='the stop button in the UI')
             case control.Command.TIGHTEN_LINES:
                 r = await self.tension_lines()
             case control.Command.HALF_CAL:
@@ -2042,7 +2042,7 @@ class AsyncObserver:
         logger.info('Debug logging over telemetry enabled')
 
     async def _handle_update_firmware(self):
-        r = await self.stop_all()
+        r = await self.stop_all(detail='a component firmware update')
         async def update_bar_task():
             for i in range(100):
                 self.send_ui(operation_progress=telemetry.OperationProgress(
@@ -2445,7 +2445,8 @@ class AsyncObserver:
             name=key,
         ))
 
-    async def invoke_motion_task(self, coro, owner=None, safety=None):
+    async def invoke_motion_task(self, coro, owner=None, safety=None, cancel_reason='replaced',
+                                 cancel_detail=None):
         """
         Cancel whatever else is happening and start a new long running motion task
         Any task that can be called this way is known in this file as a "motion task"
@@ -2464,7 +2465,9 @@ class AsyncObserver:
         Do not call stop_all from within a motion task. use slow_stop_all_spools instead
 
         owner is the maneuver the task belongs to, if any, and safety the SafetyPolicy the
-        safety monitors hold it to (the default one if not given).
+        safety monitors hold it to (the default one if not given). cancel_reason and
+        cancel_detail are what the MotionResult of a task this cancels says about why;
+        a detail for any reason but 'replaced' should read as a sentence after "because".
 
         While parked, only the motion tasks in PARKED_ALLOWED_MOTION_TASKS run; anything else
         could drag the lines across the hook, so it is dropped, and whatever is running is
@@ -2484,7 +2487,9 @@ class AsyncObserver:
         if self.motion_task is not None and not self.motion_task.done():
             logger.debug(f'current motion task {self.motion_task} done={self.motion_task.done()}')
             logger.info(f"Cancelling previous motion task: {self.motion_task.get_name()}")
-            self._cancel_motion_task(self.motion_task, 'replaced', self._title(coro.__name__))
+            if cancel_reason == 'replaced':
+                cancel_detail = self._title(coro.__name__)
+            self._cancel_motion_task(self.motion_task, cancel_reason, cancel_detail)
             try:
                 # Wait briefly for the old task's cleanup to complete.
                 result = await self.motion_task
@@ -2544,7 +2549,7 @@ class AsyncObserver:
             outcome = 'cancelled'
             reason, detail = run.cancel_reason, run.cancel_detail
             if reason == 'stopped':
-                message = f'{title} was stopped{took} by a stop command.'
+                message = f'{title} was stopped{took} by {detail or "a stop command"}.'
             elif reason == 'replaced':
                 message = f'{title} was cancelled{took} because {detail} started in its place.'
             elif reason == 'tension':
@@ -2554,6 +2559,8 @@ class AsyncObserver:
                 message = f'{title} was aborted{took} by the gantry marker monitor: {detail}.'
             elif reason == 'removed':
                 message = f'{title} was cancelled{took} because its maneuver was removed.'
+            elif detail:
+                message = f'{title} was cancelled{took} because {detail}.'
             else:
                 message = f'{title} was cancelled{took}.'
         elif task.exception() is not None:
@@ -2680,7 +2687,10 @@ class AsyncObserver:
             self.pe.recorder.log('r', position.tolist())
         self.pe.kf.reset_biases(position)
 
-    async def stop_all(self):
+    async def stop_all(self, reason='stopped', detail=None):
+        """Stop everything. reason and detail are what the MotionResult of a cancelled
+        motion task says about why; detail completes "was stopped by ..." for 'stopped', and
+        "because ..." for any other reason."""
         # stop swing cancellation so it does not keep commanding moves
         self.set_swing_cancellation(False)
 
@@ -2703,7 +2713,7 @@ class AsyncObserver:
             # Only cancel the task if it's actually still running.
             if not task_to_stop.done():
                 logger.info(f"Cancelling motion task: {task_to_stop.get_name()}")
-                self._cancel_motion_task(task_to_stop, 'stopped')
+                self._cancel_motion_task(task_to_stop, reason, detail)
 
             # await the task's completion.
             try:
@@ -3694,7 +3704,8 @@ class AsyncObserver:
         logger.warning(f'Line {line_no} looks derailed: paid out {moved:.0%} of what it was told '
                        f'to, {resisted:.0%} of its payout records resisted. Stopping.')
         # not awaited, so the monitor keeps recording while the motion task winds down
-        asyncio.create_task(self.stop_all())
+        asyncio.create_task(self.stop_all(
+            'derail', f'the {spool} spool on anchor {line_no // 2} appears to have lost its line'))
         self.send_ui(pop_message=telemetry.Popup(message=(
             f'The {spool} spool on anchor {line_no // 2} appears to have lost its line: it cannot '
             f'pay out. All motion has been stopped. Check that the line is seated on the spool.')))
@@ -3808,6 +3819,12 @@ class AsyncObserver:
     def gripper_position(self):
         """Where the position estimate puts the gripper, as a room-frame (3,) array."""
         return np.array(self.pe.grip_pose[1], dtype=float)
+
+    def people_seen(self, max_age=2.0):
+        """Everyone the person locator saw on its last pass, as (pass time, (n, 3) floor
+        positions under their feet), or (None, empty) while it is off or stale. A person seen
+        by several anchor cameras appears once per camera."""
+        return self.person_locator.people(max_age)
 
     def is_holding(self):
         """Whether the fingers are closed on something, as the estimator judges it."""
@@ -4238,7 +4255,8 @@ class AsyncObserver:
                 # safety trip turned it off on purpose, so those are left alone.
                 run = self._motion_runs.get(asyncio.current_task())
                 reason = run.cancel_reason if run is not None else None
-                if need_sc_restart and reason not in ('stopped', 'tension', 'marker'):
+                if need_sc_restart and reason not in ('stopped', 'tension', 'marker', 'derail',
+                                                      'disconnected', 'shutdown'):
                     self.set_swing_cancellation(True)
 
         except asyncio.CancelledError:
@@ -5483,7 +5501,7 @@ class AsyncObserver:
         self.send_ui(pop_message=telemetry.Popup(
             message=f'Lost connection to {display_name} at {address}'
         ))
-        await self.stop_all()
+        await self.stop_all('disconnected', f'the connection to {display_name} was lost')
 
     def speed_limit(self):
         """Fastest total gantry velocity this robot will accept, in m/s.
@@ -5647,6 +5665,8 @@ class AsyncObserver:
 
             # perception model — always started; target inference activates via SetTargetModel at runtime
             self.perception_task = asyncio.create_task(self.run_perception())
+            self.person_locator.auto_start_task = asyncio.create_task(
+                self.person_locator.start_when_cameras_ready())
 
             # optionally self-host the playroom-ui frontend, so a browser elsewhere on the LAN
             # can load the full cockpit UI from this machine with no dependency on
@@ -5732,7 +5752,7 @@ class AsyncObserver:
         # Stop the loop monitor (also restores the patched Handle._run).
         if self.loop_monitor is not None:
             await self.loop_monitor.stop()
-        result = await self.stop_all()
+        result = await self.stop_all('shutdown', 'the observer is shutting down')
         await self._stop_maneuvers()
         if self.webui_server is not None:
             self.webui_server.stop()
@@ -5763,9 +5783,10 @@ class AsyncObserver:
         if self.perception_task is not None:
             self.perception_task.cancel()
             tasks.append(self.perception_task)
-        if self.person_locator.task is not None:
-            self.person_locator.task.cancel()
-            tasks.append(self.person_locator.task)
+        for task in (self.person_locator.auto_start_task, self.person_locator.task):
+            if task is not None:
+                task.cancel()
+                tasks.append(task)
         if self.passive_safety_task is not None:
             self.passive_safety_task.cancel()
             tasks.append(self.passive_safety_task)

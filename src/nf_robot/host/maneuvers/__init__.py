@@ -3,6 +3,7 @@
 from nf_robot.host.maneuvers.basket_episodes import BasketEpisodes
 from nf_robot.host.maneuvers.cluster_sort import ClusterSort
 from nf_robot.host.maneuvers.diagnostics import Diagnostics
+from nf_robot.host.maneuvers.dodge import Dodge
 from nf_robot.host.maneuvers.drop_point import DropPoint
 from nf_robot.host.maneuvers.ferry import Ferry
 from nf_robot.host.maneuvers.find_basket import FindBasket
@@ -13,4 +14,4 @@ from nf_robot.host.maneuvers.pick_and_place import PickAndPlace
 from nf_robot.host.maneuvers.plates import Plates
 
 BUILTIN_MANEUVERS = (Parking, DropPoint, Lerobot, PickAndPlace, Plates, Diagnostics, Ferry,
-                     ClusterSort, BasketEpisodes, FindBasket, FloorClean)
+                     ClusterSort, BasketEpisodes, FindBasket, FloorClean, Dodge)

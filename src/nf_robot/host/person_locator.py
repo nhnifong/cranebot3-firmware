@@ -2,7 +2,7 @@
 
 The UI can orbit its controls around either the gamepad tag or the named position
 'person' published here. RF-DETR (COCO weights, from the `rfdetr` package) runs on every
-anchor camera about once a second, and the person found is placed at the floor point
+anchor camera about twice a second, and the person found is placed at the floor point
 under their feet - the bottom center of their box, cast to the floor - averaged over the
 cameras that see them.
 
@@ -14,7 +14,9 @@ looks the same to it, the one chosen among several is the one nearest the last k
 position of the gamepad tag. The other cameras each contribute their person nearest
 that one, if any lies close enough to be the same person.
 
-Off until the UI sends COMMAND_ENABLE_PERSON_LOCATOR.
+The observer starts it once every preferred anchor camera is producing frames, unless torch
+would run on the CPU here, where the detector would starve everything else. The UI's
+COMMAND_ENABLE_PERSON_LOCATOR and COMMAND_DISABLE_PERSON_LOCATOR turn it on and off.
 """
 
 import asyncio
@@ -31,7 +33,8 @@ logger = logging.getLogger(__name__)
 NAMED_POSITION = 'person'
 # The tag that breaks ties between several people holding something gamepad-like.
 TAG_POSITION = 'gamepad'
-PERIOD_S = 1.0
+PERIOD_S = 0.5
+CAMERA_POLL_S = 1.0
 PERSON_THRESHOLD = 0.5
 # Low, because a gamepad across the room scores 0.2 to 0.45. Only boxes inside a person
 # count, which keeps the clutter this lets through from mattering.
@@ -47,6 +50,19 @@ class PersonLocator:
         self.model = None
         self.class_names = None
         self.task = None
+        self.auto_start_task = None
+        # (time of the pass, (n, 3) floor positions) of every person every camera saw in the
+        # last pass, unmerged across cameras, or None before any pass saw a camera
+        self.last_people = None
+
+    def people(self, max_age=2.0):
+        """Floor positions of everyone seen in the last pass, as (pass time, (n, 3) array),
+        or (None, empty) when the locator is off or its last pass is older than max_age.
+        One person seen by several cameras appears once per camera."""
+        last = self.last_people
+        if not self.enabled or last is None or time.time() - last[0] > max_age:
+            return None, np.zeros((0, 3))
+        return last[0], last[1].copy()
 
     @property
     def enabled(self):
@@ -55,6 +71,27 @@ class PersonLocator:
     def start(self):
         if not self.enabled:
             self.task = asyncio.create_task(self.run())
+
+    async def start_when_cameras_ready(self):
+        """Start once every preferred anchor camera has produced a frame, if torch has a
+        GPU to run the detector on. Does nothing if the locator was already started."""
+        while not all(
+                (client := self.ob.anchors.get(num)) is not None
+                and client.last_output_frame is not None
+                for num in self.ob.config.preferred_cameras):
+            await asyncio.sleep(CAMERA_POLL_S)
+        try:
+            device = await asyncio.to_thread(self.ob.torch_device)
+        except Exception as e:
+            logger.warning(f'Not starting the person locator: no torch device ({e!r})')
+            return
+        if device == 'cpu':
+            logger.info('Not starting the person locator: torch would run it on the CPU')
+            return
+        if not self.enabled:
+            logger.info(f'Anchor cameras {list(self.ob.config.preferred_cameras)} are online, '
+                        f'starting the person locator on {device}')
+            self.start()
 
     async def stop(self):
         if self.task is not None:
@@ -66,21 +103,30 @@ class PersonLocator:
             self.task = None
 
     def _load_sync(self):
+        """Load the detector, or say why not. Checked before RFDETRMedium is built, since
+        building it downloads the 405 MB checkpoint the first time."""
+        device = self.ob.torch_device()
+        if device == 'cpu':
+            return 'it needs hardware acceleration and the torch device here is the CPU'
         from rfdetr import RFDETRMedium
         from rfdetr.assets.coco_classes import COCO_CLASSES
-        self.model = RFDETRMedium(device=self.ob.torch_device())
+        self.model = RFDETRMedium(device=device)
         self.class_names = COCO_CLASSES
+        return None
 
     async def run(self):
         logger.info('person locator starting')
         try:
             if self.model is None:
                 try:
-                    await asyncio.to_thread(self._load_sync)
+                    problem = await asyncio.to_thread(self._load_sync)
                 except Exception as e:
                     logger.error(f'Could not load the person detector: {e!r}')
                     self.ob.send_ui(pop_message=telemetry.Popup(
                         message=f'The person locator could not load RF-DETR: {e}'))
+                    return
+                if problem is not None:
+                    logger.warning(f'Not starting the person locator: {problem}')
                     return
             while True:
                 started = time.monotonic()
@@ -104,6 +150,7 @@ class PersonLocator:
         ]
         if not views:
             return None
+        seen_at = time.time()
         detections = await asyncio.to_thread(
             self.model.predict, [frame for _, frame, _ in views], threshold=HELD_THRESHOLD)
         if not isinstance(detections, list):
@@ -123,6 +170,7 @@ class PersonLocator:
                     [[(box[0] + box[2]) / 2 / w, box[3] / h]], pose, self.ob.config.camera_cal)
                 if len(feet) == 1:
                     people.append((anchor_num, feet[0], float(score), held_score))
+        self.last_people = (seen_at, np.array([[p[1][0], p[1][1], 0.0] for p in people]).reshape(-1, 3))
         if not people:
             return None
 

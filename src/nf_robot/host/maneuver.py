@@ -84,8 +84,10 @@ class MotionResult:
     name: str                   # the task's coroutine name, e.g. 'seek_goal'
     owner: str | None           # the maneuver it belonged to, None for the observer's own
     outcome: str                # 'finished', 'cancelled', 'failed', or 'refused'
-    # why it was cancelled or refused: 'stopped', 'replaced', 'tension', 'marker', 'removed',
-    # 'parked', or None when nothing recorded a reason (shutdown, a cancel from inside the task)
+    # why it was cancelled or refused: 'stopped', 'replaced', 'tension', 'marker', 'derail',
+    # 'disconnected', 'removed', 'parked', 'person' (the dodge maneuver lifted the gantry away
+    # from someone), 'shutdown', or None when nothing recorded a reason (a cancel from inside
+    # the task)
     reason: str | None
     message: str                # the same in plain language, for a person or an agent
     started_at: float
@@ -95,7 +97,7 @@ class MotionResult:
 
     @property
     def safety_trip(self):
-        return self.reason in ('tension', 'marker')
+        return self.reason in ('tension', 'marker', 'derail')
 
 
 class RunningMotion(NamedTuple):

@@ -252,7 +252,7 @@ Whatever the policy, the observer always sheds an over-tension by briefly cyclin
 | Name | |
 |---|---|
 | `TiltWatch(ob, tilt_deg=8.0, confirm_s=0.3, max_age_s=1.0)` | Call `check()` steadily. It returns a reason once the pole has leaned past `tilt_deg` for `confirm_s`, else `None`. `worst_tilt` is the steepest lean seen. |
-| `MotionResult` | How a motion task ended: `name`, `owner` (maneuver name or `None`), `outcome` (`'finished'`, `'cancelled'`, `'failed'` or `'refused'`), `reason` (`'stopped'`, `'replaced'`, `'tension'`, `'marker'`, `'parked'` or `None`), `message` (plain language), `started_at`, `ended_at`, `error` (traceback of a failure), `value` (what a finished coroutine returned). `safety_trip` is true for `'tension'` and `'marker'`. |
+| `MotionResult` | How a motion task ended: `name`, `owner` (maneuver name or `None`), `outcome` (`'finished'`, `'cancelled'`, `'failed'` or `'refused'`), `reason` (`'stopped'`, `'replaced'`, `'tension'`, `'marker'`, `'derail'`, `'disconnected'`, `'removed'`, `'parked'`, `'person'` for a dodge, `'shutdown'`, or `None`), `message` (plain language), `started_at`, `ended_at`, `error` (traceback of a failure), `value` (what a finished coroutine returned). `safety_trip` is true for `'tension'`, `'marker'` and `'derail'`. |
 | `RunningMotion` | Named tuple: `name`, `owner`, `started_at`. |
 | `ItemImage` | Named tuple: `image_rgb`, `timestamp`, `laser_range`, `gantry_position`. |
 | `ROUTE_POINT_TAG_NAMES` | Maps each `common.RoutePoint` to the named position it flies to. |
@@ -267,6 +267,7 @@ Positions are room-frame numpy arrays in meters, with z up and the floor at z=0.
 | `gantry_position()` | Where the position estimate puts the gantry. |
 | `visual_gantry_position()` | The anchor cameras' running average of the gantry marker. |
 | `gripper_position()` | Where the estimate puts the gripper. |
+| `people_seen(max_age=2.0)` | `(pass time, (n, 3) floor positions)` of everyone the person locator saw on its last pass, one row per camera sighting, or `(None, empty)` while it is off or stale. |
 | `pole_offset()` | The offset from the gantry down to the gripper. Add it to a gripper goal to get a gantry goal. |
 | `anchor_points()` | (4, 3) points the lines leave from. |
 | `inside_work_area_2d(point)` | Whether a point lies inside the floor area the robot can reach. |
@@ -336,10 +337,10 @@ Coroutines marked *motion* move the robot and may be cancelled at any `await`.
 | `prefer_swing_cancellation()` | An async context manager: swing cancellation on for the block, if verified. |
 | `set_swing_cancellation(enabled)` | Returns whether it was on. |
 | `await half_auto_calibration()` | *Motion.* Re-tension and re-reference the lines from the cameras' view of the gantry. |
-| `await invoke_motion_task(coro, owner=None, safety=None)` | Start `coro` as the motion task, cancelling the current one, and return its task. Returns `None` if it was refused because the robot is parked. Not from inside a motion task. |
+| `await invoke_motion_task(coro, owner=None, safety=None, cancel_reason='replaced', cancel_detail=None)` | Start `coro` as the motion task, cancelling the current one, and return its task. The cancelled task's `MotionResult` gets `cancel_reason`, and its message ends "because {cancel_detail}". Returns `None` if it was refused because the robot is parked. Not from inside a motion task. |
 | `current_motion_task()` | A `RunningMotion` for the task running now, or `None`. |
 | `last_motion_result()` | The `MotionResult` of the most recent motion task to end or be refused, or `None`. |
-| `await stop_all()` | Stop everything. Not from inside a motion task; use `slow_stop_all_spools` there. |
+| `await stop_all(reason='stopped', detail=None)` | Stop everything. A cancelled motion task's `MotionResult` gets `reason`; `detail` says who or what, as in "stopped by {detail}". Not from inside a motion task; use `slow_stop_all_spools` there. |
 | `override_safety(**changes)` | See `Maneuver.override_safety`. |
 | `speed_limit()` | Maximum gantry speed, in m/s. |
 | `feature_supported(feature_key)` | Whether every connected component's firmware supports a feature. |

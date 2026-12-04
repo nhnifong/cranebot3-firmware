@@ -729,7 +729,7 @@ class McpBridge(Maneuver):
         async def stop() -> dict:
             """Stop everything: cancels the motion task and swing cancellation and brings
             every spool to rest. The same as the stop button."""
-            await ob.stop_all()
+            await ob.stop_all(detail="the agent's stop tool")
             return dict(stopped=True, last_motion_result=_result_dict(ob.last_motion_result()))
 
         @tool
