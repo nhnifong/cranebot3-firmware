@@ -96,6 +96,55 @@ def room_yaw_offset(anchor_poses, yaw_reference):
     return np.arctan2(sin_term, cos_term)
 
 
+def camera_tilt_nodes(cam_tilts):
+    """Per-camera pose nodes turning the modeled 22 degree camera mount to each measured tilt."""
+    return [
+        (np.array([(22 - t) / 180.0 * np.pi, 0, 0], dtype=float), np.zeros(3, dtype=float))
+        for t in cam_tilts[:2]
+    ]
+
+
+def project_sightings(anchor_poses, raw_obs, cam_tilts, gantry_marker_inv=gantry_april_inv):
+    """Every sighting in raw_obs projected into the room at these anchor poses, as
+    {marker name: (n, 3) array of positions}. Markers with no sightings are left out."""
+    tilt_nodes = camera_tilt_nodes(cam_tilts)
+    projected = {}
+    for marker_name, sightings in raw_obs.items():
+        positions = []
+        for anchor_idx, marker_pose_cams in enumerate(sightings):
+            for marker_pose_cam in marker_pose_cams:
+                if marker_pose_cam is None:
+                    continue
+                pose_list = [
+                    anchor_poses[anchor_idx],
+                    model_constants.arp_anchor_camera,
+                    tilt_nodes[anchor_idx],
+                    marker_pose_cam,
+                ]
+                if marker_name == 'gantry':
+                    pose_list.append(gantry_marker_inv)
+                positions.append(compose_poses(pose_list)[1])
+        if positions:
+            projected[marker_name] = np.array(positions)
+    return projected
+
+
+def origin_consistency_rms(anchor_poses, raw_obs, cam_tilts, gantry_marker_inv=gantry_april_inv):
+    """The origin_consistency residual unweighted, as an rms distance in meters per sighting:
+    origin sightings from the room origin, every other marker's from its own centroid.
+
+    anchor_poses must be in the solver frame (origin card at z=0), not the floor frame
+    optimize_arp_anchors returns."""
+    squared = []
+    for marker_name, positions in project_sightings(
+            anchor_poses, raw_obs, cam_tilts, gantry_marker_inv).items():
+        if marker_name == 'origin':
+            squared.extend(np.sum(positions ** 2, axis=1))
+        elif len(positions) > 1:
+            squared.extend(np.sum((positions - positions.mean(axis=0)) ** 2, axis=1))
+    return float(np.sqrt(np.mean(squared))) if squared else 0.0
+
+
 def multi_card_residuals(x, raw_obs, diamond_observations, initial_eyelets=None, debug=False, fixed_anchor_poses=None, line_deltas=None, cam_tilts=(22, 22), gripper_obs=None, diamond_size=DIAMOND_SIZE, yaw_reference=None, gantry_marker_inv=gantry_april_inv):
     """
     Computes the vector of residuals (differences) for least_squares.
@@ -144,42 +193,13 @@ def multi_card_residuals(x, raw_obs, diamond_observations, initial_eyelets=None,
     # cameras see (keeps the two views consistent as the geometry moves).
     card_centroids = {}
 
-    # Pre-calculate the extra tilt nodes for the cameras
-    tilt_nodes = []
-    for i in range(2):
-        extratilt = 22 - cam_tilts[i]
-        tilt_nodes.append((np.array([extratilt / 180.0 * np.pi, 0, 0], dtype=float), np.zeros(3, dtype=float)))
+    tilt_nodes = camera_tilt_nodes(cam_tilts)
 
     # ---------------------------------------------------------
     # Camera-based Residuals (Origin & Consistency)
     # ---------------------------------------------------------
-    for marker_name, sightings in raw_obs.items():
-        valid_sightings = []
-        
-        for anchor_idx, marker_pose_cams in enumerate(sightings):
-            for marker_pose_cam in marker_pose_cams:
-                if marker_pose_cam is None:
-                    continue
-                
-                # Chain: Anchor -> Camera -> Marker
-                pose_list = [
-                    anchor_poses[anchor_idx],
-                    model_constants.arp_anchor_camera,
-                    tilt_nodes[anchor_idx],
-                    marker_pose_cam
-                ]
-                if marker_name == 'gantry':
-                    pose_list.append(gantry_marker_inv)
-                
-                pose_in_room = compose_poses(pose_list)
-                
-                # Extract translation (tvec is index 1)
-                valid_sightings.append(pose_in_room[1])
-
-        if not valid_sightings:
-            continue
-            
-        projected_positions = np.array(valid_sightings)
+    for marker_name, projected_positions in project_sightings(
+            anchor_poses, raw_obs, cam_tilts, gantry_marker_inv).items():
         card_centroids[marker_name] = np.mean(projected_positions, axis=0)
 
         if marker_name == 'origin':
@@ -738,7 +758,9 @@ def optimize_arp_anchors(raw_obs, diamond_observations=None, initial_eyelet_gues
 
     Returns:
         tuple: (optimized_anchor_poses, optimized_eyelet_positions, floor_z, fit_info)
-        fit_info: {'total_cost': float, 'costs': {category: float, ...}, 'converged': bool, 'nfev': int|None}.
+        fit_info: {'total_cost': float, 'costs': {category: float, ...}, 'converged': bool, 'nfev': int|None,
+            'origin_consistency_rms_m': float}. origin_consistency_rms_m is how far, in meters,
+            a typical card sighting lands from where the fit says that card is.
             total_cost is the same weighted sum-of-squares the optimizer minimized (lower is
             better), computed identically every call, so it's directly comparable across
             calibration attempts to catch a regression.
@@ -851,6 +873,10 @@ def optimize_arp_anchors(raw_obs, diamond_observations=None, initial_eyelet_gues
     else:
         optimized_anchors = result_x[:12].reshape((2, 2, 3))
         optimized_eyelets = result_x[12:].reshape((2, 3))
+
+    # in the solver frame, where the origin residual is measured from the room origin
+    fit_info['origin_consistency_rms_m'] = origin_consistency_rms(
+        optimized_anchors, raw_obs, cam_tilts, gantry_marker_inv)
 
     # The optimizer solves in a "provisional" frame with the origin card pinned
     # to [0, 0, 0]. Re-level that frame so z=0 sits on the floor rather than on

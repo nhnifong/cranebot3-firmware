@@ -42,6 +42,7 @@ HOLD_LOOP_HZ = 100
 HOLD_STALE_COMMANDS = 20  # commands in a row with no feedback before aborting
 EMPTY_SPOOL_RADIUS_M = 0.036  # the most tension per N.m, so the tension limit trips early, not late
 POS_WRAP_RAD = 25.0  # reported position wraps over [-12.5, 12.5] rad
+WIND_MAX_REV_PER_S = 4.0  # spool speed at --wind-speed 1
 WIND_RADIUS_M = 0.0362  # spool radius used to turn a length of line into revolutions, fishing line or power line
 
 
@@ -520,12 +521,22 @@ def measure_hold_torques(motors):
     return results
 
 
+def positive_float(text):
+    value = float(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f'must be greater than 0, got {text}')
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--winding', choices=server_conf.WINDINGS, default=server_conf.WINDING_DEFAULT,
                         help='How much line to wind (default %(default)s): '
                              + ', '.join(f'{name} {low:g} m lower / {high:g} m upper'
                                          for name, (low, high) in winding_lengths.items()))
+    parser.add_argument('--wind-speed', type=positive_float, default=1.0, metavar='FRACTION',
+                        help='Winding speed as a fraction of normal (%(default)s = '
+                             f'{WIND_MAX_REV_PER_S:g} rev/s), e.g. 0.5 for half speed')
     args = parser.parse_args()
 
     # The cranebot service grabs the can bus and camera, so it must be stopped first.
@@ -588,7 +599,7 @@ def main():
                 input("Press Enter when ready to wind...")
             try:
                 motor.enable()
-                wind_with_ramp(motor, direction, revs, max_rev_per_s=4.0)
+                wind_with_ramp(motor, direction, revs, max_rev_per_s=WIND_MAX_REV_PER_S * args.wind_speed)
             finally:
                 motor.send_cmd_vel(target_velocity=0)
                 motor.disable()

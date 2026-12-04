@@ -258,6 +258,12 @@ STABLE_RUN_MAX_ROT_DEV_DEG = 2.0
 # fewer sightings than this cannot show that a tag held still
 STABLE_RUN_MIN_POSES = 6
 
+# Pass 1's room is what the robot first moves in, so a fit whose card sightings miss where it
+# puts the cards by more than this rms is not trusted to move on: the commanded line lengths
+# fight the real geometry and trip the tension limit. A pass 1 fed stale sightings scored 0.42;
+# the same data without them scored 0.02.
+PASS1_MAX_ORIGIN_CONSISTENCY_RMS_M = 0.40
+
 
 def _pose_run_instability(poses, min_poses=STABLE_RUN_MIN_POSES):
     """None when this run of camera-frame (rotation vector, translation) poses held still,
@@ -4517,6 +4523,19 @@ class AsyncObserver:
             if self.rec_diagnostics:
                 self._record_calibration_fitness('anchors_pass1', fit_info)
             logger.info(f'Obtained result from optimize_arp_anchors anchor_poses=\n{anchor_poses}\neyelet_positions=\n{eyelet_positions}')
+
+            # before save_poses_arp, so a rejected fit never replaces the poses on disk
+            rms = fit_info['origin_consistency_rms_m']
+            if rms > PASS1_MAX_ORIGIN_CONSISTENCY_RMS_M:
+                self.slow_stop_all_spools()
+                self.send_ui(pop_message=telemetry.Popup(
+                    message="Calibration stopped: the two anchor cameras disagree about where the "
+                            f"calibration cards are (by {rms * 100:.0f} cm on average). Make sure "
+                            "every card lies flat, nothing moves or covers them while the cameras "
+                            "watch, and try again."))
+                raise RuntimeError(
+                    f'Pass 1 origin consistency rms {rms:.3f} m exceeds '
+                    f'{PASS1_MAX_ORIGIN_CONSISTENCY_RMS_M} m')
 
             # The room's yaw is a gauge freedom of the residuals, so later passes are free to
             # spin the whole solution about z and silently invalidate the room-spin constant and

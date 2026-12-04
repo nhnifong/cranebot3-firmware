@@ -182,6 +182,10 @@ Newer images also provide these as `qgrip` and `qanc`.
 
 These scripts both check whether everything is connected as it should be and interactively help wind the spools with the correct amount of wire.
 
+To wind the anchor spools more slowly, give the speed as a fraction of normal, e.g. half speed:
+
+    /opt/robot/env/bin/qa-anchor-arp --wind-speed 0.5
+
 To update to the lastest nf_robot version in a component
 
     /opt/robot/env/bin/pip install --upgrade "nf_robot[pi]"
