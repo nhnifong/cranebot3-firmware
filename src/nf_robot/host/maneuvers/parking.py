@@ -466,6 +466,7 @@ class Parking(Maneuver):
         # Maximum permissible pole tilt while trying to park
         TILT_DEG = 10.0
         TILT_CONFIRM_S = 0.2
+        DESCENT_TILT_DEG = 18.0       # looser while lowering onto the hook
         # offsets to apply to subsequent attempts. from the recorded parking spot
         # y is aligned to the track into the mouth of the hook. X is purpendicular to the track.
         ATTEMPT_OFFSETS_M = (
@@ -621,7 +622,7 @@ class Parking(Maneuver):
                 # 5. lower until the hook takes the weight.
                 free = await ob.measure_free_tension()
                 parked_limit = float(np.sum(free)) * PARKED_FRACTION
-                tilt = TiltWatch(ob, tilt_deg=TILT_DEG, confirm_s=TILT_CONFIRM_S)
+                tilt = TiltWatch(ob, tilt_deg=DESCENT_TILT_DEG, confirm_s=TILT_CONFIRM_S)
                 logger.info(f'Park: lowering up to {DESCENT_M * 100:.0f}cm, parked when the '
                             f'lines total under {parked_limit:.2f}N (free '
                             f'{np.round(free, 2)}N)')
