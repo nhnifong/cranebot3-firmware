@@ -176,6 +176,32 @@ class AnchorFrames:
         self.path = self.reader = None
 
 
+def episode_rows(root, cameras, fps):
+    """One row per episode: its length and where each named camera's frames sit. Only the
+    named cameras are read, since a merged dataset can carry empty columns for cameras it
+    dropped."""
+    import pyarrow.parquet as pq
+
+    rows = []
+    for path in sorted((root / "meta" / "episodes").glob("**/*.parquet")):
+        table = pq.read_table(path).to_pylist()
+        for r in table:
+            videos = {}
+            for camera in cameras:
+                start = r.get(f"videos/{camera}/from_timestamp")
+                if start is None:
+                    continue
+                videos[camera] = {
+                    "chunk": r[f"videos/{camera}/chunk_index"],
+                    "file": r[f"videos/{camera}/file_index"],
+                    "base": int(round(start * fps)),
+                }
+            rows.append({"episode_index": r["episode_index"], "length": r["length"],
+                         "videos": videos})
+    rows.sort(key=lambda r: r["episode_index"])
+    return rows
+
+
 def range_prefix(start, end):
     return f"{SHARD_PREFIX}-{start:05d}-{end:05d}"
 
@@ -189,10 +215,8 @@ def label(repo_id, root, output_root, device, episodes=None, cameras=CAMERAS,
 
     from tqdm import tqdm
 
-    from nf_robot.ml.lerobot.reblend_ortho import _episode_rows
-
     fps = float(json.loads((root / "meta" / "info.json").read_text())["fps"])
-    all_episodes = _episode_rows(root)
+    all_episodes = episode_rows(root, cameras, fps)
     start, end = episodes if episodes else (0, len(all_episodes))
     chosen = [e for e in all_episodes if start <= e["episode_index"] < end]
     missing = [c for c in cameras if any(c not in e["videos"] for e in chosen)]
