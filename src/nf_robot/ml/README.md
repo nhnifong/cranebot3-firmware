@@ -480,6 +480,8 @@ Notes:
 These are **not** lerobot policies — they're standalone regression models with their own
 training tooling. Targeting is `ortho_target`, which reads the orthographic floor
 projection; grasping is `visual_servoing`, which drives the gripper down onto an object.
+`people` finds people's feet and the operator in the anchor cameras
+([people/readme.md](people/readme.md)).
 See each module's docs for its distill/train/evaluate workflow.
 
 Push trained weights to the Hub (PUSH TO PROD):
