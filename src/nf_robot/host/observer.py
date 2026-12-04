@@ -3820,6 +3820,10 @@ class AsyncObserver:
         """Where the position estimate puts the gripper, as a room-frame (3,) array."""
         return np.array(self.pe.grip_pose[1], dtype=float)
 
+    def gantry_parked(self):
+        """Whether the gantry is on the parking hook, as far as the saved park data knows."""
+        return self._gantry_parked()
+
     def people_seen(self, max_age=2.0):
         """Everyone the person locator saw on its last pass, as (pass time, (n, 3) floor
         positions under their feet), or (None, empty) while it is off or stale. A person seen

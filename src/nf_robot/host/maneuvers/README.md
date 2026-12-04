@@ -267,6 +267,7 @@ Positions are room-frame numpy arrays in meters, with z up and the floor at z=0.
 | `gantry_position()` | Where the position estimate puts the gantry. |
 | `visual_gantry_position()` | The anchor cameras' running average of the gantry marker. |
 | `gripper_position()` | Where the estimate puts the gripper. |
+| `gantry_parked()` | Whether the gantry is on the parking hook. Motion tasks are refused while it is. |
 | `people_seen(max_age=2.0)` | `(pass time, (n, 3) floor positions)` of everyone the person locator saw on its last pass, one row per camera sighting, or `(None, empty)` while it is off or stale. |
 | `pole_offset()` | The offset from the gantry down to the gripper. Add it to a gripper goal to get a gantry goal. |
 | `anchor_points()` | (4, 3) points the lines leave from. |
