@@ -14,6 +14,12 @@ looks the same to it, the one chosen among several is the one nearest the last k
 position of the gamepad tag. The other cameras each contribute their person nearest
 that one, if any lies close enough to be the same person.
 
+The 'persondetector people' debug command swaps RF-DETR for the people model
+(ml/people), a head on the DINOv2 backbone the other models share, until restart. It
+predicts the foot point and the chance each person is the operator directly; a person
+counts as holding the gamepad when that chance reaches OPERATOR_THRESHOLD, and the choice
+among them is made as above.
+
 The observer starts it once every preferred anchor camera is producing frames, unless torch
 would run on the CPU here, where the detector would starve everything else. The UI's
 COMMAND_ENABLE_PERSON_LOCATOR and COMMAND_DISABLE_PERSON_LOCATOR turn it on and off.
@@ -40,6 +46,9 @@ PERSON_THRESHOLD = 0.5
 # count, which keeps the clutter this lets through from mattering.
 HELD_THRESHOLD = 0.15
 HELD_CLASSES = ('remote', 'cell phone')
+DETECTORS = ('rfdetr', 'people')
+# The people model's operator probability at which a person counts as holding the gamepad.
+OPERATOR_THRESHOLD = 0.5
 # Feet estimates from two cameras further apart than this are taken to be two people.
 SAME_PERSON_RADIUS_M = 1.0
 
@@ -47,8 +56,10 @@ SAME_PERSON_RADIUS_M = 1.0
 class PersonLocator:
     def __init__(self, observer):
         self.ob = observer
+        self.detector = 'rfdetr'
         self.model = None
         self.class_names = None
+        self.device = None
         self.task = None
         self.auto_start_task = None
         # (time of the pass, (n, 3) floor positions) of every person every camera saw in the
@@ -93,6 +104,21 @@ class PersonLocator:
                         f'starting the person locator on {device}')
             self.start()
 
+    async def set_detector(self, name):
+        """Switch between RF-DETR and the people model, restarting the locator if it was
+        running."""
+        if name not in DETECTORS:
+            raise ValueError(f'unknown person detector {name!r}, expected one of {DETECTORS}')
+        if name == self.detector:
+            return
+        was_running = self.enabled
+        await self.stop()
+        self.detector = name
+        self.model = None
+        logger.info(f'person detector is now {name}')
+        if was_running:
+            self.start()
+
     async def stop(self):
         if self.task is not None:
             self.task.cancel()
@@ -108,6 +134,15 @@ class PersonLocator:
         device = self.ob.torch_device()
         if device == 'cpu':
             return 'it needs hardware acceleration and the torch device here is the CPU'
+        self.device = device
+        if self.detector == 'people':
+            from nf_robot.common.model_revisions import pinned_revision
+            from nf_robot.ml.people.model import PEOPLE_MODEL_REPOID, load_model
+            revision = None if self.ob.local_models else pinned_revision(PEOPLE_MODEL_REPOID)
+            self.model, checkpoint = load_model(device, self.ob.local_models, revision)
+            logger.info(f'people model ready: epoch {checkpoint.get("epoch")}, '
+                        f'metrics {checkpoint.get("metrics")}')
+            return None
         from rfdetr import RFDETRMedium
         from rfdetr.assets.coco_classes import COCO_CLASSES
         self.model = RFDETRMedium(device=device)
@@ -123,7 +158,7 @@ class PersonLocator:
                 except Exception as e:
                     logger.error(f'Could not load the person detector: {e!r}')
                     self.ob.send_ui(pop_message=telemetry.Popup(
-                        message=f'The person locator could not load RF-DETR: {e}'))
+                        message=f'The person locator could not load {self.detector}: {e}'))
                     return
                 if problem is not None:
                     logger.warning(f'Not starting the person locator: {problem}')
@@ -151,25 +186,17 @@ class PersonLocator:
         if not views:
             return None
         seen_at = time.time()
-        detections = await asyncio.to_thread(
-            self.model.predict, [frame for _, frame, _ in views], threshold=HELD_THRESHOLD)
-        if not isinstance(detections, list):
-            detections = [detections]
+        frames = [frame for _, frame, _ in views]
+        detect = self._detect_people if self.detector == 'people' else self._detect_rfdetr
+        found = await asyncio.to_thread(detect, frames)
 
         # (anchor, feet xy, person score, held score), every person in every camera
         people = []
-        for (anchor_num, frame, pose), det in zip(views, detections):
-            h, w = frame.shape[:2]
-            names = [self.class_names.get(int(c)) for c in det.class_id]
-            boxes = [(b, s) for b, s, n in zip(det.xyxy, det.confidence, names)
-                     if n == 'person' and s >= PERSON_THRESHOLD]
-            held = [(b, s) for b, s, n in zip(det.xyxy, det.confidence, names) if n in HELD_CLASSES]
-            for box, score in boxes:
-                held_score = max((float(s) for b, s in held if _center_inside(b, box)), default=0.0)
-                feet = project_pixels_to_floor(
-                    [[(box[0] + box[2]) / 2 / w, box[3] / h]], pose, self.ob.config.camera_cal)
+        for (anchor_num, _, pose), sightings in zip(views, found):
+            for uv, score, held_score in sightings:
+                feet = project_pixels_to_floor([uv], pose, self.ob.config.camera_cal)
                 if len(feet) == 1:
-                    people.append((anchor_num, feet[0], float(score), held_score))
+                    people.append((anchor_num, feet[0], score, held_score))
         self.last_people = (seen_at, np.array([[p[1][0], p[1][1], 0.0] for p in people]).reshape(-1, 3))
         if not people:
             return None
@@ -185,6 +212,36 @@ class PersonLocator:
         # logger.debug(f'person locator: {len(people)} people, holder score {primary[3]:.2f}, '
         #              f'cameras {[p[0] for p in chosen]}, at {xy.round(2)}')
         return np.array([xy[0], xy[1], 0.0])
+
+    def _detect_rfdetr(self, frames):
+        """Per frame, every person as (foot uv, score, held score): the bottom center of
+        their box, and the best gamepad-like detection whose center is inside it."""
+        detections = self.model.predict(frames, threshold=HELD_THRESHOLD)
+        if not isinstance(detections, list):
+            detections = [detections]
+        found = []
+        for frame, det in zip(frames, detections):
+            h, w = frame.shape[:2]
+            names = [self.class_names.get(int(c)) for c in det.class_id]
+            boxes = [(b, s) for b, s, n in zip(det.xyxy, det.confidence, names)
+                     if n == 'person' and s >= PERSON_THRESHOLD]
+            held = [(b, s) for b, s, n in zip(det.xyxy, det.confidence, names) if n in HELD_CLASSES]
+            found.append([
+                ([(box[0] + box[2]) / 2 / w, box[3] / h], float(score),
+                 max((float(s) for b, s in held if _center_inside(b, box)), default=0.0))
+                for box, score in boxes])
+        return found
+
+    def _detect_people(self, frames):
+        """Per frame, every person as (foot uv, score, held score), the held score being the
+        operator probability once it reaches OPERATOR_THRESHOLD."""
+        from nf_robot.ml.people.model import predict_frames
+
+        return [
+            [(list(map(float, uv)), float(score),
+              float(operator) if operator >= OPERATOR_THRESHOLD else 0.0)
+             for uv, score, operator in zip(f['uv'], f['score'], f['operator'])]
+            for f in predict_frames(self.model, frames, self.device)]
 
     def _choose(self, people):
         """The sighting to locate: among those holding something gamepad-like, the one

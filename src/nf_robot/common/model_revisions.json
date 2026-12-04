@@ -23,5 +23,11 @@
     "pinned_at": "2026-10-06",
     "title": "Upload basket_center.pth with huggingface_hub",
     "committed_at": "2026-10-06"
+  },
+  "naavox/people": {
+    "revision": "f0552fc15a1b78ea2dd0cae3d6b5b975cb716017",
+    "pinned_at": "2026-12-04",
+    "title": "Upload people.pth with huggingface_hub",
+    "committed_at": "2026-12-04"
   }
 }

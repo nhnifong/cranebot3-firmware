@@ -109,7 +109,22 @@ This writes `models/people.pth`. Each epoch reports these on eval:
 - `operator_pick`: in frames with one labeled operator, how often the person with the
   highest operator probability is them. This is the choice the host makes.
 
-### 4. Publish
+### 4. Evaluate
+
+```sh
+python -m nf_robot.ml.people.evaluate --data_root datasets/people \
+    --thresholds 0.2 0.3 0.4 0.5 --preview_dir datasets/people/eval_preview
+```
+
+This scores the newest checkpoint in `naavox/people` on the eval split, with the same
+metrics training reports, once per foot threshold. `--revision` picks an older commit, and
+`--model_path models/people.pth` scores a local checkpoint instead. Without `--data_root` it
+downloads `naavox/people_labels`.
+
+The preview draws the labels as hollow circles (green operator, red not) and the
+predictions as dots shaded from red to green by operator probability, with their scores.
+
+### 5. Publish
 
 ```sh
 hf upload naavox/people models/people.pth people.pth
@@ -128,5 +143,20 @@ Then pin it, and commit the change to `common/model_revisions.json`:
 python -m nf_robot.ml.pin_latest_model --people
 ```
 
-The host does not use this model yet. `predict_frames` in [model.py](model.py) is the call
-the person locator would make in place of RF-DETR.
+### 6. Try it on the robot
+
+The person locator runs RF-DETR unless told otherwise. On a robot running this branch,
+with the model pinned, type in the debug box:
+
+```
+persondetector people
+```
+
+This switches the locator to the people model until the observer restarts, restarting the
+locator if it was running. `persondetector rfdetr` switches back. With `--local_models`, it
+reads `models/people.pth` instead of the pinned hub commit.
+
+A person counts as holding the gamepad when the model's operator probability is at least
+0.5 (`OPERATOR_THRESHOLD` in [host/person_locator.py](../../host/person_locator.py)). Who is
+chosen among several is decided as it is for RF-DETR. The orbit's `person` marker and the
+dodge both follow whichever detector is running.

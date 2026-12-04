@@ -1769,6 +1769,14 @@ class AsyncObserver:
                 self.set_height_hold(parts[1] == 'on')
             else:
                 logger.warning(f'invalid heighthold command, expected "heighthold on|off": {item.action}')
+        if words and words[0] == 'persondetector':
+            # 'persondetector rfdetr|people' picks what the person locator runs until restart
+            if len(words) == 2 and words[1] in ('rfdetr', 'people'):
+                await self.person_locator.set_detector(words[1])
+            else:
+                logger.warning(f'invalid persondetector command, expected "persondetector '
+                               f'rfdetr|people": {item.action}. It is '
+                               f'{self.person_locator.detector}')
         if words and words[0] == 'zones':
             # 'zones on|off' turns keep out and keep in zone enforcement on or off until restart
             if len(words) == 2 and words[1] in ('on', 'off'):
