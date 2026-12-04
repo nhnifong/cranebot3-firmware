@@ -48,6 +48,7 @@ CONTACT_PRESSURE = 0.2     # finger_pressure above which the fingers are holding
 
 # --- Playback and control ---
 ROW_HZ = 20                # rows played per second, as Dream's own loop plays them
+FINETUNE_ROW_HZ = 30       # a fine-tune's rows are one frame apart in its 30 fps dataset
 # A gap with no row played longer than this (an outage, not the hold between slow calls) ramps in again
 RESUME_AFTER_S = 8.0
 CAMERA_SIZE = (320, 176)   # width x height the model sees
@@ -340,8 +341,35 @@ class StringmanDream:
             self.robot.disconnect()
 
 
-def run_episode(client, dream, stringman: StringmanDream, prompt, seconds):
-    """Plays Dream-1's chunks on Stringman for one task, ROW_HZ rows a second."""
+class VelocityEMA:
+    """Exponential moving average of the gantry velocity, time constant tau_s; tau_s 0 passes it through."""
+
+    def __init__(self, tau_s, workspace):
+        self.tau_s = tau_s
+        self.workspace = workspace
+        self.value = np.zeros(3)
+
+    def __call__(self, move: Move, gripper_pos, dt):
+        if self.tau_s <= 0:
+            return move
+        self.value = self.value + (move.velocity - self.value) * (dt / (self.tau_s + dt))
+        velocity = self.value.copy()
+        # the average remembers motion toward a z limit the IK has since stopped
+        ws = self.workspace
+        if (gripper_pos[2] <= ws.z_lo and velocity[2] < 0) or (gripper_pos[2] >= ws.z_hi and velocity[2] > 0):
+            velocity[2] = self.value[2] = 0.0
+        return Move(velocity=velocity, wrist_speed=move.wrist_speed, finger_speed=move.finger_speed)
+
+    def hold(self):
+        """The gantry was told to stop: start again from rest."""
+        self.value = np.zeros(3)
+
+
+def run_episode(client, dream, stringman: StringmanDream, prompt, seconds, velocity_ema_s=0.0):
+    """Plays Dream-1's chunks on Stringman for one task, ROW_HZ rows a second.
+
+    @param velocity_ema_s Time constant of the EMA on the gantry velocity, seconds; 0 for none.
+    """
     row_s = 1.0 / ROW_HZ
     planner = Planner(client, dream)
     plan = None  # (t_obs, rows, the row it took over at)
@@ -354,6 +382,7 @@ def run_episode(client, dream, stringman: StringmanDream, prompt, seconds):
     next_tick = time.monotonic()
     last_print = 0.0
     last_row_at = 0.0  # when a row was last played
+    ema = VelocityEMA(velocity_ema_s, stringman.ik.workspace)
     while end is None or time.monotonic() < end:
         fresh = stringman.frames_fresh()
         if fresh:
@@ -404,7 +433,8 @@ def run_episode(client, dream, stringman: StringmanDream, prompt, seconds):
             next_xyz = rows[0][k + 1] if k + 1 < len(rows[0]) else None
             ramp = min(1.0, (now - session_start) / RAMP_S)
             cap = RAMP_START_SPEED + ramp * (MAX_SPEED - RAMP_START_SPEED)
-            move = stringman.ik.follow(stringman.state(), xyz, rot6, grip, next_xyz, max_speed=cap)
+            state = stringman.state()
+            move = ema(stringman.ik.follow(state, xyz, rot6, grip, next_xyz, max_speed=cap), state.gripper_pos, row_s)
             stringman.send(move)
             last_row_at = now
             if now - last_print > 1.0:
@@ -415,6 +445,7 @@ def run_episode(client, dream, stringman: StringmanDream, prompt, seconds):
                       f"finger {move.finger_speed:.0f} deg/s")
         else:
             stringman.stop()  # no row due, or a stale camera: hold still
+            ema.hold()
 
         next_tick += row_s
         time.sleep(max(0.0, next_tick - time.monotonic()))
@@ -451,20 +482,25 @@ def main():
                         help="index in the anchor poses of the anchor carrying anchor_camera_0")
     parser.add_argument("--max-z", type=float, default=DEFAULT_MAX_Z, help="highest gripper pose z sent, metres")
     parser.add_argument("--remote-stream-token", default=None)
-    parser.add_argument("--row-hz", type=float, default=ROW_HZ,
-                        help="rows played per second; a 48-row chunk lasts 48/row-hz s, which must outlast "
+    parser.add_argument("--row-hz", type=float, default=None,
+                        help=f"rows played per second (default {ROW_HZ}, or {FINETUNE_ROW_HZ} for a fine-tune); a 48-row chunk lasts 48/row-hz s, which must outlast "
                              "the round trip or every row is past when it lands")
     parser.add_argument("--trip-log", default="dream_round_trips.log",
                         help="text file getting one line per call to Dream: its time, timing, and any error")
+    parser.add_argument("--velocity-ema-s", type=float, default=0.0,
+                        help="time constant, seconds, of an exponential moving average on the gantry velocity "
+                             "the IK commands (0, the default, for none); try 0.3")
     parser.add_argument("--live", action="store_true",
                         help="send the moves to Stringman; without it nothing moves")
     args = parser.parse_args()
 
-    ROW_HZ = args.row_hz  # read by run_episode, the IK's feed-forward and the policy's pacing
+    finetuned = args.checkpoint.startswith("dream-1-ft:")
+    # read by run_episode, the IK's feed-forward and the policy's pacing
+    ROW_HZ = args.row_hz or (FINETUNE_ROW_HZ if finetuned else ROW_HZ)
+    print(f"playing {ROW_HZ:g} rows a second")
 
     import dream
 
-    finetuned = args.checkpoint.startswith("dream-1-ft:")
     stringman = StringmanDream(args.uri, args.live, finetuned, args.overhead_anchor, args.max_z,
                                args.remote_stream_token)
     stringman.connect()
@@ -484,7 +520,7 @@ def main():
             if not args.live:
                 print("dry run: nothing is sent to Stringman (add --live once the page has been checked)")
             client.reset_episode()
-            run_episode(client, dream, stringman, args.prompt, args.seconds)
+            run_episode(client, dream, stringman, args.prompt, args.seconds, args.velocity_ema_s)
     finally:
         stringman.disconnect()
 
