@@ -21,6 +21,7 @@ MODELS = {
     "targeting": ("nf_robot.ml.ortho_target.model", "TARGETING_MODEL_REPOID"),
     "drop_point": ("nf_robot.ml.placer.model", "DROP_POINT_MODEL_REPOID"),
     "basket_center": ("nf_robot.ml.basket.model", "BASKET_MODEL_REPOID"),
+    "people": ("nf_robot.ml.people.model", "PEOPLE_MODEL_REPOID"),
 }
 
 
