@@ -14,9 +14,12 @@ looks the same to it, the one chosen among several is the one nearest the last k
 position of the gamepad tag. The other cameras each contribute their person nearest
 that one, if any lies close enough to be the same person.
 
-The observer starts it once every preferred anchor camera is producing frames, unless torch
-would run on the CPU here, where the detector would starve everything else. The UI's
-COMMAND_ENABLE_PERSON_LOCATOR and COMMAND_DISABLE_PERSON_LOCATOR turn it on and off.
+It is off until something needs it, so the detector is not loaded otherwise. Two things
+can: the UI orbiting its controls around the person (COMMAND_ENABLE_PERSON_LOCATOR and
+COMMAND_DISABLE_PERSON_LOCATOR), and automatic dodging ('autododge on|off', see
+maneuvers/dodge.py). Each holds its own reason with want(), and the locator runs while any
+reason is held. It will not run where torch would use the CPU, since the detector would
+starve everything else.
 """
 
 import asyncio
@@ -34,7 +37,6 @@ NAMED_POSITION = 'person'
 # The tag that breaks ties between several people holding something gamepad-like.
 TAG_POSITION = 'gamepad'
 PERIOD_S = 0.5
-CAMERA_POLL_S = 1.0
 PERSON_THRESHOLD = 0.5
 # Low, because a gamepad across the room scores 0.2 to 0.45. Only boxes inside a person
 # count, which keeps the clutter this lets through from mattering.
@@ -50,7 +52,8 @@ class PersonLocator:
         self.model = None
         self.class_names = None
         self.task = None
-        self.auto_start_task = None
+        # why the locator is running, e.g. 'orbit', 'dodge'. It runs while this is non-empty.
+        self.wanted_by = set()
         # (time of the pass, (n, 3) floor positions) of every person every camera saw in the
         # last pass, unmerged across cameras, or None before any pass saw a camera
         self.last_people = None
@@ -72,26 +75,16 @@ class PersonLocator:
         if not self.enabled:
             self.task = asyncio.create_task(self.run())
 
-    async def start_when_cameras_ready(self):
-        """Start once every preferred anchor camera has produced a frame, if torch has a
-        GPU to run the detector on. Does nothing if the locator was already started."""
-        while not all(
-                (client := self.ob.anchors.get(num)) is not None
-                and client.last_output_frame is not None
-                for num in self.ob.config.preferred_cameras):
-            await asyncio.sleep(CAMERA_POLL_S)
-        try:
-            device = await asyncio.to_thread(self.ob.torch_device)
-        except Exception as e:
-            logger.warning(f'Not starting the person locator: no torch device ({e!r})')
-            return
-        if device == 'cpu':
-            logger.info('Not starting the person locator: torch would run it on the CPU')
-            return
-        if not self.enabled:
-            logger.info(f'Anchor cameras {list(self.ob.config.preferred_cameras)} are online, '
-                        f'starting the person locator on {device}')
+    async def want(self, reason, wanted):
+        """Hold or release one reason for the locator to run. It starts with the first reason
+        held and stops when the last is released. The model stays loaded once loaded."""
+        if wanted:
+            self.wanted_by.add(reason)
             self.start()
+        else:
+            self.wanted_by.discard(reason)
+            if not self.wanted_by:
+                await self.stop()
 
     async def stop(self):
         if self.task is not None:

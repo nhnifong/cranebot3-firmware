@@ -104,7 +104,7 @@ Pass back `next_event_seq` to get only what is new.
 
 ### When a person comes near: dodges
 
-While the person locator is on (the user turns it on in the UI), anyone who comes within 0.75 m of the gripper makes the robot **dodge**. It cancels whatever motion task is running, yours or a maneuver's, and lifts the gantry to 1.83 m (6 ft), but no higher than 30 cm below the lowest pull point, and short of any keep out zone. It never dodges while parked, and it does not dodge again while a dodge runs or while the gantry is still as high as the last one took it. It does not come back down or restart anything. That is left to you. **Expect this to happen now and then in a home.** It is not a fault.
+Automatic dodging is off unless the user turns it on with the `autododge on` debug command; it is still being tested. While it is on, anyone who comes within 0.75 m of the gripper makes the robot **dodge**. It cancels whatever motion task is running, yours or a maneuver's, and lifts the gantry to 1.83 m (6 ft), but no higher than 30 cm below the lowest pull point, and short of any keep out zone. It never dodges while parked, and it does not dodge again while a dodge runs or while the gantry is still as high as the last one took it. It does not come back down or restart anything. That is left to you. **Expect this to happen now and then in a home.** It is not a fault.
 
 You see two things. The cancelled task's result has reason `person`, and just before it a `report` event of kind `dodge` gives the positions to go back to:
 

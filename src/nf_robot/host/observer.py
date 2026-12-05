@@ -1120,8 +1120,6 @@ class AsyncObserver:
         # config.swing_latency is the round trip time between an IMU measurement on the
         # gripper and our input moving the spools. Tune it with calibrate_swing_latency
         # (the 'swinglatencycal' debug command). It varies by host machine.
-        # If cancellation seems wonky, the gripper may have a different timezone than the
-        # host; run the sync_timezone debug command to fix.
         try:
             self.send_ui(swing_cancellation_state=telemetry.SwingCancellationState(enabled=True, present='.'))
             r = await self.flush_tele_buffer()
@@ -1479,13 +1477,13 @@ class AsyncObserver:
         enough to the ideal that it damps (rather than pumps), so nothing gets
         thrown around.
 
-        The coarse pass spreads its candidates wide (0.3, 0, 0.6) rather than sweeping a
-        narrow range: the ideal latency depends on host event-loop contention and can land
-        as high as ~0.6s. A spread this wide means the outer candidates can pump hard
-        rather than damp, but the safety amplitude cap stops those early, and whichever
-        candidate is nearest the ideal still yields a clean, low residual to lock onto.
+        The coarse pass spreads its candidates across the whole range (0.2, 0, 0.4) rather
+        than sweeping a narrow one: the ideal latency depends on host event-loop contention.
+        A spread this wide means the outer candidates can pump rather than damp, but the
+        safety amplitude cap stops those early, and whichever candidate is nearest the ideal
+        still yields a clean, low residual to lock onto.
 
-        0.3 is tried first because it is usually the answer, and a coarse trial under
+        0.2 is tried first because it is the middle of the range, and a coarse trial under
         COARSE_GOOD_ENOUGH_RAD is close enough to refine around directly. Stopping there skips
         the two candidates most likely to pump, and the fine pass that follows supplies the
         trials MIN_TRIALS wants.
@@ -2020,9 +2018,10 @@ class AsyncObserver:
             case control.Command.SAFE_COMPONENT_SHUTDOWN:
                 r = await self.shutdown_all_bots()
             case control.Command.ENABLE_PERSON_LOCATOR:
-                self.person_locator.start()
+                # the UI orbiting its controls around the person
+                await self.person_locator.want('orbit', True)
             case control.Command.DISABLE_PERSON_LOCATOR:
-                await self.person_locator.stop()
+                await self.person_locator.want('orbit', False)
             case _:
                 entry = self._maneuver_commands.get(cmd)
                 if entry is None:
@@ -5669,8 +5668,8 @@ class AsyncObserver:
 
             # perception model — always started; target inference activates via SetTargetModel at runtime
             self.perception_task = asyncio.create_task(self.run_perception())
-            self.person_locator.auto_start_task = asyncio.create_task(
-                self.person_locator.start_when_cameras_ready())
+            # the person locator is not started here: it loads its detector only when the UI
+            # orbits around the person or 'autododge on' asks for it
 
             # optionally self-host the playroom-ui frontend, so a browser elsewhere on the LAN
             # can load the full cockpit UI from this machine with no dependency on
@@ -5787,10 +5786,9 @@ class AsyncObserver:
         if self.perception_task is not None:
             self.perception_task.cancel()
             tasks.append(self.perception_task)
-        for task in (self.person_locator.auto_start_task, self.person_locator.task):
-            if task is not None:
-                task.cancel()
-                tasks.append(task)
+        if self.person_locator.task is not None:
+            self.person_locator.task.cancel()
+            tasks.append(self.person_locator.task)
         if self.passive_safety_task is not None:
             self.passive_safety_task.cancel()
             tasks.append(self.passive_safety_task)

@@ -1,8 +1,10 @@
 """Dodge: lifting the gantry out of the way of a person who comes near the gripper.
 
-Watches the person locator, so it only acts while that is enabled. It never dodges while
-the gantry is parked. The rise goes to 6 ft or CEILING_MARGIN_M below the lowest pull point,
-whichever is lower; move_direction_speed still stops it short at any enforced zone.
+Off until the 'autododge on' debug command turns it on, for the rest of the run or until
+'autododge off'; it is still being tested. Turning it on also starts the person locator,
+which it watches. It never dodges while the gantry is parked. The rise goes to 6 ft or
+CEILING_MARGIN_M below the lowest pull point, whichever is lower; move_direction_speed
+still stops it short at any enforced zone.
 
 One dodge at a time: none starts while one runs, nor after one ends with the gantry still
 at the height it reached, since rising again would only stop where it stopped before.
@@ -42,6 +44,7 @@ class Dodge(Maneuver):
         self._last_pass = None
         # gantry height where the last dodge ended, None until one has
         self._dodged_to = None
+        self.enabled = False
 
     def target_z(self):
         """The gantry height a dodge rises to."""
@@ -62,9 +65,23 @@ class Dodge(Maneuver):
     async def start(self):
         self.spawn(self.watch(), name='dodge watch')
 
+    @verb('autododge')
+    async def set_enabled(self, state=None):
+        """'autododge on|off': dodge people who come near the gripper, or stop doing so."""
+        if state not in ('on', 'off'):
+            logger.warning(f'expected "autododge on|off", automatic dodging is '
+                           f'{"on" if self.enabled else "off"}')
+            return
+        self.enabled = state == 'on'
+        # the locator only runs while something wants it, so it is loaded and started here
+        await self.ob.person_locator.want(self.name, self.enabled)
+        logger.info(f'Automatic dodging {state}')
+
     async def watch(self):
         while True:
             await asyncio.sleep(POLL_S)
+            if not self.enabled:
+                continue
             seen_at, people = self.ob.people_seen()
             if seen_at is None or seen_at == self._last_pass:
                 continue
