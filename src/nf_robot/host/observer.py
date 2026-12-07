@@ -490,9 +490,6 @@ class AsyncObserver:
         # motor torque on/off state, mirrored to the UI via torque_state whenever it
         # changes. Sourced from what the anchors report rather than what was commanded.
         self.torque_enabled = True
-        # set while passive_safety cycles torque to shed an over-tension. That is a safety
-        # action, not an operator one, so it is kept out of the reported torque state.
-        self._torque_reports_suppressed = False
         # set by monitor_gantry_visibility to the phrase describing why it aborted a running
         # calibration, so the calibration's own cancel handler can report the real reason.
         self.gantry_marker_fault = None
@@ -2105,11 +2102,8 @@ class AsyncObserver:
         """Push the anchors' aggregate torque state to the UI when it changes.
 
         Called by every anchor client that reports a torque state. Torque counts as on
-        only when every connected anchor says it is on. Automatic torque cycling done
-        for safety is suppressed, so the UI only ever shows operator-driven state.
+        only when every connected anchor says it is on.
         """
-        if self._torque_reports_suppressed:
-            return
         states = [client.conn_status.motor_enabled for client in self.anchors.values()]
         enabled = bool(states) and all(s == telemetry.MotorTorque.ENABLED for s in states)
         if enabled != self.torque_enabled:
@@ -2256,16 +2250,10 @@ class AsyncObserver:
                 logger.warning(f'Tension limit reached! backing off. limit={max_safe_tension} actual={ema}')
                 self.zero_input_velocities()
                 self._respond_to_over_tension(ema.copy())
-                # Shedding tension by cycling torque is a safety action, not an
-                # operator one, so it must not move the UI's torque toggle.
-                self._torque_reports_suppressed = True
-                try:
-                    await self.set_torque(False)
-                    await asyncio.sleep(1)
-                    await self.set_torque(True)
-                    await asyncio.sleep(1)
-                finally:
-                    self._torque_reports_suppressed = False
+                await self.set_torque(False)
+                await asyncio.sleep(1)
+                await self.set_torque(True)
+                await asyncio.sleep(1)
             await asyncio.sleep(0.2)
 
     def _report_gantry_marker_fault(self, key, phrase, message, detail, once_per_session=False):

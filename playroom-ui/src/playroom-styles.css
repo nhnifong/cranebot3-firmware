@@ -972,6 +972,21 @@ h2 {
 
 .stat-line { display: flex; align-items: center; gap: 10px; }
 
+/* Help text must not grow the footer: the box takes the height the other footer items set
+   and scrolls anything taller. Out of flow, the text can't size the box, hence the width. */
+body:not(.mobile) .footer-help {
+  align-self: stretch;
+  position: relative;
+  flex: 0 1 26em;
+  min-width: 10em;
+}
+body:not(.mobile) .footer-help > .stat-line {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  align-items: safe center;
+}
+
 .status-dot {
   height: 10px;
   width: 10px;
@@ -1743,6 +1758,13 @@ h2 {
   background: rgba(0, 0, 0, 0.4);
   pointer-events: none;
   transform-origin: center left;
+}
+/* In the strip under the expanded gripper feed; fixed so it tracks the viewport, not the 3D labels. */
+.floating-gauge.floating-gauge-docked {
+  position: fixed;
+  width: 200px;
+  height: 14px;
+  z-index: 51;
 }
 .gauge-fill {
   height: 100%;
