@@ -406,7 +406,7 @@ Scripts are good for one-off measurements. For anything you will run more than o
 ## Setup
 
 ```sh
-pip install "nf_robot[host,mcp]"
+pip install "nf_robot[host]"
 stringman-headless --mcp --mcp_allow_code --maneuver_dir ./agent_maneuvers
 claude mcp add --transport http stringman http://127.0.0.1:4250/mcp
 ```

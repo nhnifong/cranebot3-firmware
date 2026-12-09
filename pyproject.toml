@@ -41,6 +41,8 @@ host = [
     "rfdetr>=1.11",
     # ortho_target.dataset.write_user_labels, behind the UI's "Add targets to dataset"
     "pyarrow",
+    # the agent server (stringman-headless --mcp); mcp 2 renamed FastMCP to MCPServer
+    "mcp>=2.3,<3",
 ]
 dev = [
     "pytest",
@@ -66,10 +68,8 @@ pi = [
     "pyzbar",
     "damiao-motor",
 ]
-# the agent server (stringman-headless --mcp); mcp 2 renamed FastMCP to MCPServer
-mcp = [
-    "mcp>=2.3,<3",
-]
+# empty: mcp moved into host; kept so "nf_robot[host,mcp]" still resolves
+mcp = []
 
 [project.scripts]
 # Main Applications

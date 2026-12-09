@@ -1,4 +1,5 @@
 from __future__ import annotations
+print("Loading stringman motion controller")
 
 import signal
 import sys
@@ -15,7 +16,6 @@ from zeroconf.asyncio import (
     AsyncServiceBrowser,
     AsyncServiceInfo,
     AsyncZeroconf,
-    AsyncZeroconfServiceTypes,
     InterfaceChoice,
 )
 from multiprocessing import Pool, Process
@@ -79,6 +79,8 @@ logger = logging.getLogger(__name__)
 # Define the service names for network discovery
 arp_gripper_service_name = 'cranebot-gripper-arpeggio-service'
 arp_anchor_service_name = 'cranebot-anchor-arpeggio-service'
+# every component advertises under this type (component_server.register_mdns_service)
+component_service_type = '_http._tcp.local.'
 
 N_ANCHORS = 2
 N_LINES = 4
@@ -5643,16 +5645,10 @@ class AsyncObserver:
             if self.aiozc is None:
                 self.aiozc = AsyncZeroconf(ip_version=IPVersion.V4Only, interfaces=InterfaceChoice.All)
 
-            try:
-                services = list(
-                    await AsyncZeroconfServiceTypes.async_find(aiozc=self.aiozc, ip_version=IPVersion.V4Only)
-                )
-                self.aiobrowser = AsyncServiceBrowser(
-                    self.aiozc.zeroconf, services, handlers=[self.on_service_state_change]
-                )
-            except asyncio.exceptions.CancelledError:
-                await self.aiozc.async_close()
-                return
+            # returns at once; components arrive through on_service_state_change as they answer
+            self.aiobrowser = AsyncServiceBrowser(
+                self.aiozc.zeroconf, [component_service_type], handlers=[self.on_service_state_change]
+            )
 
             # perception model — always started; target inference activates via SetTargetModel at runtime
             self.perception_task = asyncio.create_task(self.run_perception())
@@ -6428,7 +6424,7 @@ def main():
         default=None,
         metavar="PORT",
         help="Serve an MCP server for AI agents at http://127.0.0.1:PORT/mcp (4250 if no port "
-             "is given). Needs the mcp extra. See host/mcp_bridge/GUIDE.md."
+             "is given). See host/mcp_bridge/GUIDE.md."
     )
     parser.add_argument(
         "--mcp_allow_code",
