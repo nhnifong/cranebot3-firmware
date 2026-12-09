@@ -20,6 +20,7 @@ from nf_robot.common.pose_functions  import *
 from nf_robot.common.util import *
 from nf_robot.generated.nf import telemetry
 from nf_robot.host.video_streamer import NfVideoStreamer
+from nf_robot.host.clock_sync import ClockOffset
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +70,13 @@ class ComponentClient:
         self.connected = False  # status of connection to websocket
         self.receive_task = None  # Task for receiving messages from websocket
         self.video_task = None  # Task for streaming video
+        # host time at which the current video stream's frame clock reads zero. None until
+        # the component's clock offset is known; see _latch_stream_start
         self.stream_start_ts = None
+        # the same moment by the component's own clock, as video_ready reported it
+        self.stream_start_robot_ts = None
+        # see _localize_timestamps
+        self.clock = ClockOffset(name=address)
         self.pool = pool
         self.stat = stat
         self.last_gantry_frame_coords = None
@@ -240,6 +247,7 @@ class ComponentClient:
                 if packet.dts is None:
                     continue  # flush packet at stream end, not real data
 
+                self._latch_stream_start()
                 self._service_recording(stream, packet)
 
                 if self.video_streamer is not None:
@@ -247,8 +255,12 @@ class ComponentClient:
 
                 pool_stopped = False
                 for av_frame in packet.decode():
-                    # determine the wall time when the frame was captured
-                    timestamp = self.stream_start_ts + av_frame.time
+                    # determine the host time when the frame was captured. Until the
+                    # component's clock offset is known, arrival time is the best guess.
+                    if self.stream_start_ts is None:
+                        timestamp = time.time()
+                    else:
+                        timestamp = self.stream_start_ts + av_frame.time
                     self.last_frame_cap_time = timestamp
 
                     fr = av_frame.to_ndarray(format='rgb24')
@@ -344,14 +356,8 @@ class ComponentClient:
         while the sample window is still empty, so a caller can name what to assume before
         the stream has said anything.
 
-        One caveat on the absolute value. Capture is stamped by the component's own clock
-        (stream_start_ts comes from the bot, plus the frame's time in the container) and
-        "here" by ours, so any offset between the two machines is inside this number. It is
-        a latency plus a clock skew. A control loop that needs to know *when* a frame was
-        taken should prefer comparing capture times to other bot-stamped times - the grip
-        sensor records are stamped on the gripper too, so that comparison has no skew in it
-        at all - and use this for reporting, for sanity checks, and for reaching across to
-        quantities that only exist on this side.
+        The first frames of a stream, before the component's clock offset is known, are
+        stamped with their arrival time and read as zero.
         """
         if not self.latency_samples:
             return default
@@ -474,7 +480,10 @@ class ComponentClient:
             # result reports "non-existing PPS 0 referenced" and throws the frames away as
             # far as the next keyframe - which is the same place starting here begins. The
             # wait costs one GOP, before the sweep it is recording has started moving.
-            if not packet.is_keyframe:
+            # Also wait for the stream start to be known in host time, which a recording's
+            # frame times are counted from. That is normally settled within the first
+            # messages after connecting, long before anything records.
+            if not packet.is_keyframe or self.stream_start_ts is None:
                 self._recording_skipped += 1
                 return
             container = av.open(str(self.recording_path), 'w', format='mpegts')
@@ -557,6 +566,8 @@ class ComponentClient:
         was_connected = False
         try:
             async with websockets.connect(ws_uri, max_size=None, open_timeout=10) as websocket:
+                # the component may have rebooted onto a different time since last connection
+                self.clock.reset()
                 self.connected = True
                 was_connected = True
                 logger.info(f"Connected to {ws_uri}.")
@@ -652,12 +663,17 @@ class ComponentClient:
         while self.connected:
             try:
                 message = await websocket.recv()
+                arrived = time.time()
                 # print(f'received message of length {len(message)}')
                 update = json.loads(message)
+                self._localize_timestamps(update, arrived)
                 if 'video_ready' in update:
                     port = int(update['video_ready'][0])
-                    self.stream_start_ts = float(update['video_ready'][1])
-                    logger.debug(f'stream_start_ts={self.stream_start_ts} ({time.time()-self.stream_start_ts:.2f}s ago)')
+                    # see _latch_stream_start
+                    self.stream_start_robot_ts = float(update['video_ready'][1])
+                    self.stream_start_ts = None
+                    logger.debug(f'stream_start_ts={self.stream_start_robot_ts} by the '
+                                 f'component clock (clock offset {self.clock.offset})')
                     # A component announces this again every time it relaunches its camera,
                     # e.g. after a resolution change. The threads of the previous session
                     # are demuxing a stream that is already gone and holding ports the new
@@ -722,6 +738,58 @@ class ComponentClient:
         if vid_thread is not None:
             # vid_thread should stop because self.connected is False
             vid_thread.join()
+
+    # Fields a component stamps with its own clock. Each is a list of rows whose first element
+    # is the stamp: spool records (time, length, speed, torque), spool diagnostics, and gyro
+    # samples (time, x, y).
+    _STAMPED_ROW_FIELDS = ('line_record', 'spool0', 'spool1', 'spool0_diag', 'spool1_diag',
+                           'gyro_record')
+
+    def _localize_timestamps(self, update, arrived):
+        """Convert every component-clock stamp in this message to host time, in place.
+
+        The message's send stamp (sent_at) feeds the clock offset estimate. Firmware older
+        than that field doesn't send it, so for those the newest measurement stamp in the
+        message stands in: it was taken at most one send interval before sending.
+        """
+        fresh = update.pop('sent_at', None)
+        if fresh is None:
+            candidates = []
+            gs = update.get('grip_sensors')
+            if isinstance(gs, dict) and 'time' in gs:
+                candidates.append(gs['time'])
+            if 'st' in update:
+                candidates.append(update['st'])
+            for field in ('line_record', 'spool0', 'spool1', 'gyro_record'):
+                rows = update.get(field)
+                if rows:
+                    candidates.append(rows[-1][0])
+            fresh = max(candidates) if candidates else None
+        if fresh is not None:
+            self.clock.observe(fresh, arrived)
+        offset = self.clock.offset
+        if offset is None:
+            return
+
+        for field in self._STAMPED_ROW_FIELDS:
+            rows = update.get(field)
+            if rows:
+                update[field] = [[row[0] - offset, *row[1:]] for row in rows]
+        gs = update.get('grip_sensors')
+        if isinstance(gs, dict) and 'time' in gs:
+            gs['time'] = gs['time'] - offset
+        if 'st' in update:
+            update['st'] = update['st'] - offset
+
+    def _latch_stream_start(self):
+        """Fix the current stream's start in host time, once the clock offset is known.
+
+        Latched once per stream rather than converted per frame: frame times count from the
+        stream start on the component's clock as it read then, so if that clock is stepped
+        mid-stream, the frames keep the old base and a fresh conversion would be wrong.
+        """
+        if self.stream_start_ts is None and self.stream_start_robot_ts is not None:
+            self.stream_start_ts = self.clock.to_host(self.stream_start_robot_ts)
 
     async def send_commands(self, update):
         if self.connected:

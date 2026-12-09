@@ -213,7 +213,7 @@ class GripperArpServer(RobotComponentServer):
         self.time_last_commanded_finger_speed = 0
         self.time_last_commanded_wrist_speed = 0
 
-        self.last_time_imu = time.time()
+        self.last_time_imu = time.monotonic()
 
         self.last_gyro = np.zeros(2)
         self.filtered_alpha = np.zeros(2)
@@ -315,8 +315,8 @@ class GripperArpServer(RobotComponentServer):
         self.motor_loop_pause = False
         await asyncio.sleep(0.1)
         self.setWrist(540)
-        end = time.time() + 4
-        while time.time() < end:
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
             logging.info(self.getWristAngle())
             await asyncio.sleep(0.05)
         a = self.getWristAngle()
@@ -524,7 +524,7 @@ class GripperArpServer(RobotComponentServer):
         if self.finger_overload_passes >= self.conf['OVERLOAD_PASSES']:
             logging.warning(f"Finger motor load ({finger_data['load']}) exceeds limit. Disabling torque for 1s.")
             self.motors.torque_enable(FINGER, False)
-            self.finger_torque_reenable_time = time.time() + 1.0
+            self.finger_torque_reenable_time = time.monotonic() + 1.0
             self.finger_overload_passes = 0
 
             if self.in_force_mode:
@@ -536,7 +536,7 @@ class GripperArpServer(RobotComponentServer):
         if self.wrist_overload_passes >= self.conf['OVERLOAD_PASSES']:
             logging.warning(f"Wrist motor load ({wrist_data['load']}) exceeds limit. Disabling torque for 1s.")
             self.motors.torque_enable(WRIST, False)
-            self.wrist_torque_reenable_time = time.time() + 1.0
+            self.wrist_torque_reenable_time = time.monotonic() + 1.0
             self.wrist_overload_passes = 0
 
     def get_current_grip_force(self):
@@ -585,14 +585,14 @@ class GripperArpServer(RobotComponentServer):
             self.desired_finger_angle = self.saved_finger_angle
             logging.info(f'finger angle at startup = {self.desired_finger_angle}')
 
-            last_movement_time = time.time()
+            last_movement_time = time.monotonic()
 
             # what was last written to each motor, so the loop only sends real changes
             last_sent_finger_angle = self.desired_finger_angle
             self.last_sent_wrist_angle = self.desired_wrist_angle
 
             while self.run_server:
-                now = time.time()
+                now = time.monotonic()
                 
                 # something else (calibration, untwist) has taken the motors
                 if self.motor_loop_pause:
@@ -705,14 +705,16 @@ class GripperArpServer(RobotComponentServer):
         if self.imu is None:
             return
         while True:
-            now = time.time()
+            now = time.monotonic()
             dt = now - self.last_time_imu
             self.last_time_imu = now
+            # dt above is monotonic so a clock step can't jump the pendulum's phase
+            sample_time = time.time()
 
             current_gyro = np.array(self.imu.gyro[:2]) # rad/s
 
             if self.record_gyro:
-                self.raw_gyro.append([now, float(current_gyro[0]), float(current_gyro[1])])
+                self.raw_gyro.append([sample_time, float(current_gyro[0]), float(current_gyro[1])])
 
             # advance the virtual pendulum's phase to now, then pull the velocity
             # component toward what the gyro actually reads
@@ -722,16 +724,16 @@ class GripperArpServer(RobotComponentServer):
             self.state[:, 0] += self.observation_gain * (current_gyro - self.state[:, 0])
 
             self.update['sm'] = self.state.tolist()
-            self.update['st'] = self.last_time_imu
+            self.update['st'] = sample_time
 
             await asyncio.sleep(1/100)
 
     def setFingerSpeed(self, deg_per_second):
-        self.time_last_commanded_finger_speed = time.time()
+        self.time_last_commanded_finger_speed = time.monotonic()
         self.desired_finger_speed = deg_per_second
 
     def setWristSpeed(self, deg_per_second):
-        self.time_last_commanded_wrist_speed = time.time()
+        self.time_last_commanded_wrist_speed = time.monotonic()
         self.desired_wrist_speed = deg_per_second
             
     def setFingers(self, angle):
@@ -759,9 +761,9 @@ class GripperArpServer(RobotComponentServer):
         if v < 2.2:
             logging.info("Voltage too low on finger pad ({v}). Is pressure sensor connected?")
 
-        start = time.time()
+        start = time.monotonic()
         load = 0
-        while v > 2.2 and time.time() < start+16:
+        while v > 2.2 and time.monotonic() < start+16:
             self.motors.set_position(FINGER, pos + rel)
             rel -= 20
 
@@ -938,8 +940,8 @@ class GripperArpServer(RobotComponentServer):
         pressed = pressure > 0.2
 
         if pressed and not self.was_pressed:
-            self.taps.append(time.time())
-            tap_count = len(list(filter(lambda t: t>time.time()-2, self.taps)))
+            self.taps.append(time.monotonic())
+            tap_count = len(list(filter(lambda t: t>time.monotonic()-2, self.taps)))
             if tap_count == 5:
                 self.reset_wifi_event.set()
         self.was_pressed = pressed
