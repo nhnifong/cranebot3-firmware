@@ -20,7 +20,7 @@
                one holding the gamepad.
 
 The foot point is the floor point under a person, as an image point; host code casts it
-to the floor with project_pixels_to_floor, as it does RF-DETR's box bottoms now. People are
+to the floor with project_pixels_to_floor. People are
 read out as the local maxima of the foot head.
 """
 

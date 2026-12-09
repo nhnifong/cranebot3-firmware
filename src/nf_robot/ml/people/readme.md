@@ -1,9 +1,10 @@
 # People
 
 Finds every person in an anchor camera frame, as the image point under their feet, and
-says which of them is the operator holding the gamepad. It is meant to replace RF-DETR in
-[host/person_locator.py](../../host/person_locator.py), so the robot needs only the DINOv2
-backbone the other models already share, instead of a second 405 MB detector.
+says which of them is the operator holding the gamepad. It is the default detector in
+[host/person_locator.py](../../host/person_locator.py), in place of RF-DETR, so the robot
+needs only the DINOv2 backbone the other models already share, instead of a second 405 MB
+detector.
 
 ## The model
 
@@ -145,18 +146,29 @@ python -m nf_robot.ml.pin_latest_model --people
 
 ### 6. Try it on the robot
 
-The person locator runs RF-DETR unless told otherwise. On a robot running this branch,
-with the model pinned, type in the debug box:
+The person locator runs the people model, from the pinned hub commit, or from
+`models/people.pth` with `--local_models`. To compare against RF-DETR, type in the debug box:
 
 ```
-persondetector people
+persondetector rfdetr
 ```
 
-This switches the locator to the people model until the observer restarts, restarting the
-locator if it was running. `persondetector rfdetr` switches back. With `--local_models`, it
-reads `models/people.pth` instead of the pinned hub commit.
+This switches the locator to RF-DETR until the observer restarts, restarting the locator if
+it was running. RF-DETR is only imported and loaded then. `persondetector people` switches
+back.
 
 A person counts as holding the gamepad when the model's operator probability is at least
 0.5 (`OPERATOR_THRESHOLD` in [host/person_locator.py](../../host/person_locator.py)). Who is
-chosen among several is decided as it is for RF-DETR. The orbit's `person` marker and the
+chosen among several is decided as it is for RF-DETR, by the gamepad tag. The orbit's `person` marker and the
 dodge both follow whichever detector is running.
+
+To see what the model makes of a live scene, run beside the observer:
+
+```sh
+python -m nf_robot.ml.people.live_diag --out ~/people_diag_run1
+```
+
+It reads the anchor cameras' local MJPEG streams every 0.5 s and saves each frame with
+every person's foot point, person score and operator probability drawn on it, plus
+`predictions.jsonl`. Ctrl-C stops it. Add `--local_models` to match an observer started
+with it.

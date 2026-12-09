@@ -1,26 +1,24 @@
 """Locating the operator in the anchor cameras, as an alternative to the 'gamepad' tag.
 
 The UI can orbit its controls around either the gamepad tag or the named position
-'person' published here. RF-DETR (COCO weights, from the `rfdetr` package) runs on every
-anchor camera about twice a second, and the person found is placed at the floor point
-under their feet - the bottom center of their box, cast to the floor - averaged over the
-cameras that see them.
+'person' published here. The people model (ml/people), a head on the DINOv2 backbone the
+other models share, runs on every anchor camera about twice a second. For each person it
+predicts the floor point under their feet, as an image point cast to the floor, and the
+chance that they are the operator holding the gamepad. A person seen by several cameras is
+placed at the average of their feet across those cameras.
 
-With more than one person in the room the one wanted is the one holding the gamepad.
-COCO has no gamepad class, but the detector reliably calls one a "remote", or now and
-then a "cell phone", and puts that box inside the hands of whoever holds it. So the
-people with such a detection inside their box are the candidates, and since a phone
-looks the same to it, the one chosen among several is the one nearest the last known
-position of the gamepad tag. The other cameras each contribute their person nearest
-that one, if any lies close enough to be the same person.
+With more than one person in the room the one wanted is the operator. Those whose operator
+chance reaches OPERATOR_THRESHOLD are the candidates, and the one chosen among several is
+the one nearest the last known position of the gamepad tag. The other cameras each
+contribute their person nearest that one, if any lies close enough to be the same person.
 
-The 'persondetector people' debug command swaps RF-DETR for the people model
-(ml/people), a head on the DINOv2 backbone the other models share, until restart. It
-predicts the foot point and the chance each person is the operator directly; a person
-counts as holding the gamepad when that chance reaches OPERATOR_THRESHOLD, and the choice
-among them is made as above.
+The 'persondetector rfdetr' debug command swaps in RF-DETR (COCO weights, from the `rfdetr`
+package) until restart. COCO has no gamepad class, but RF-DETR reliably calls one a
+"remote", or now and then a "cell phone", and puts that box inside the hands of whoever
+holds it, so the people with such a detection inside their box are its candidates. It is
+imported and loaded only when selected.
 
-It is off until something needs it, so the detector is not loaded otherwise. Two things
+The locator is off until something needs it, so the detector is not loaded otherwise. Two things
 can: the UI orbiting its controls around the person (COMMAND_ENABLE_PERSON_LOCATOR and
 COMMAND_DISABLE_PERSON_LOCATOR), and automatic dodging ('autododge on|off', see
 maneuvers/dodge.py). Each holds its own reason with want(), and the locator runs while any
@@ -58,7 +56,7 @@ SAME_PERSON_RADIUS_M = 1.0
 class PersonLocator:
     def __init__(self, observer):
         self.ob = observer
-        self.detector = 'rfdetr'
+        self.detector = 'people'
         self.model = None
         self.class_names = None
         self.device = None
@@ -98,7 +96,7 @@ class PersonLocator:
                 await self.stop()
 
     async def set_detector(self, name):
-        """Switch between RF-DETR and the people model, restarting the locator if it was
+        """Switch between the people model and RF-DETR, restarting the locator if it was
         running."""
         if name not in DETECTORS:
             raise ValueError(f'unknown person detector {name!r}, expected one of {DETECTORS}')
@@ -122,8 +120,8 @@ class PersonLocator:
             self.task = None
 
     def _load_sync(self):
-        """Load the detector, or say why not. Checked before RFDETRMedium is built, since
-        building it downloads the 405 MB checkpoint the first time."""
+        """Load the detector, or say why not. Checked before anything is built, since
+        building RFDETRMedium downloads its 405 MB checkpoint the first time."""
         device = self.ob.torch_device()
         if device == 'cpu':
             return 'it needs hardware acceleration and the torch device here is the CPU'
