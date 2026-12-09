@@ -499,6 +499,29 @@ class StringmanPilotConfig(betterproto2.Message):
     agent, or by the host when they are edited in the UI. See docs/keep_out_zones.md.
     """
 
+    input_shaper: "str | None" = betterproto2.field(
+        29, betterproto2.TYPE_STRING, optional=True
+    )
+    """
+    Input shaper applied to lateral gantry velocity: "zv", "zvd" or "off". Unset in a
+    config written before the field existed, where the loader fills in the default.
+    """
+
+    gantry_accel_limit: "float | None" = betterproto2.field(
+        30, betterproto2.TYPE_FLOAT, optional=True
+    )
+    """
+    Limit on lateral gantry acceleration in m/s^2, 0 for none. Unset as above.
+    """
+
+    accel_sink_gain: "float | None" = betterproto2.field(
+        31, betterproto2.TYPE_FLOAT, optional=True
+    )
+    """
+    Downward gantry velocity added per unit of lateral acceleration, in seconds, 0 for
+    none. Unset as above.
+    """
+
 
 default_message_pool.register_message(
     "nf.config", "StringmanPilotConfig", StringmanPilotConfig

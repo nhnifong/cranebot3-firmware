@@ -1,6 +1,7 @@
 """Parking: recording where the hook is, settling the gantry onto it, and lifting it off."""
 
 import asyncio
+import functools
 import logging
 import time
 
@@ -38,6 +39,16 @@ MOUTH_TAG_MIN_SIGHTINGS = 5
 TAG_NOT_SEEN_MESSAGE = ('This parking hook location or lighting does not allow the marker to '
                         'be seen. See parking hook install guide '
                         'https://neufangled.com/docs/arp_install_guide/#mounting-the-parking-hook')
+
+
+def unshaped(method):
+    """Run method with input shaping suspended. Parking steers by short, precise moves into
+    and out of the hook, which shaping would smear out by up to a swing period."""
+    @functools.wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        with self.ob.suspend_input_shaping():
+            return await method(self, *args, **kwargs)
+    return wrapper
 
 
 class Parking(Maneuver):
@@ -131,6 +142,7 @@ class Parking(Maneuver):
         return rotation @ (recorded[1] - now_pose[1])
 
     @command(control.Command.RECORD_PARK, motion=True)
+    @unshaped
     async def record_park(self):
         """Record where the parking hook is, and how an anchor camera sees the gantry tag
         from the mouth of it.
@@ -440,6 +452,7 @@ class Parking(Maneuver):
             await asyncio.sleep(LOOP_S)
 
     @command(control.Command.PARK, motion=True)
+    @unshaped
     async def park(self):
         """Fly home and settle the gantry onto the parking hook.
 
@@ -729,6 +742,7 @@ class Parking(Maneuver):
             ob.set_swing_cancellation(False)
 
     @command(control.Command.UNPARK, motion=True)
+    @unshaped
     async def unpark(self):
         """Lift the gantry off the parking hook and fly it clear into the room.
 

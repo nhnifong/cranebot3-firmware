@@ -224,6 +224,17 @@ message StringmanPilotConfig {
   // Keep out and keep in zones the gantry and gripper must respect. Written by hand, by an
   // agent, or by the host when they are edited in the UI. See docs/keep_out_zones.md.
   repeated common.Zone zones = 28;
+
+  // Input shaper applied to lateral gantry velocity: "zv", "zvd" or "off". Unset in a
+  // config written before the field existed, where the loader fills in the default.
+  optional string input_shaper = 29;
+
+  // Limit on lateral gantry acceleration in m/s^2, 0 for none. Unset as above.
+  optional float gantry_accel_limit = 30;
+
+  // Downward gantry velocity added per unit of lateral acceleration, in seconds, 0 for
+  // none. Unset as above.
+  optional float accel_sink_gain = 31;
 }
 
 // Tunable constants used by AsyncObserver.pick_and_place_loop

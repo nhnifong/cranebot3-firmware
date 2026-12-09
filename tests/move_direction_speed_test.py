@@ -54,6 +54,11 @@ class MoveDirectionSpeedTest(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         config = create_default_config()
         config.last_gantry_pos = common.Vec3(x=float(START[0]), y=float(START[1]), z=float(START[2]))
+        # these tests are about one call's summing, limits and zones; smoothing spreads a
+        # move over later sends
+        config.input_shaper = 'off'
+        config.gantry_accel_limit = 0.0
+        config.accel_sink_gain = 0.0
         path = Path(self.tmp.name) / 'configuration.json'
         save_config(config, path)
         self.ob = AsyncObserver(terminate_with_ui=False, config_path=str(path), run_ortho=False,

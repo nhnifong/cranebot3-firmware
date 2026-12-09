@@ -5,6 +5,7 @@ import signal
 import sys
 import faulthandler
 import threading
+import contextlib
 import time
 import socket
 import asyncio
@@ -133,6 +134,37 @@ HEIGHT_HOLD_MIN_RANGE_M = 0.3
 HEIGHT_HOLD_DRIVE_MPS = 0.001
 # (m/s) the correction is only re-sent once it has changed by this much
 HEIGHT_HOLD_RESEND_MPS = 0.002
+# Gantry acceleration limit ('accellimit on|off|M_S2', saved as config.gantry_accel_limit;
+# 'on' and new configs get this value, mirrored in config_loader). The spools' own acceleration limits
+# act per line, so a sharp change in gantry velocity leaves the lines briefly disagreeing
+# about where the gantry is and it jumps in altitude. Ramping the lateral part of the summed
+# velocity in gantry space keeps every line within what its spool can track; the vertical
+# part is left alone. Swing cancellation is exempt: it has to respond within its latency to
+# damp anything.
+GANTRY_ACCEL_LIMIT_MPS2 = 0.9
+# (s) how often the limited velocity is re-sent while it is still catching up to the command
+GANTRY_ACCEL_STEP_S = 0.02
+# (s) the most time one step may ramp over, so a late send can't jump the velocity
+GANTRY_ACCEL_MAX_DT_S = 0.1
+# Input shaping ('inputshaping off|zv|zvd', saved as config.input_shaper and suspended
+# during swing tuning, see suspend_input_shaping). The lateral part of the same summed velocity is
+# replaced by a weighted sum of itself delayed by fractions of the pendulum's period, timed so
+# the swing each delayed copy starts is cancelled by the next. Every change in the command
+# then leaves no swing behind, at the cost of reaching it a half (zv) or whole (zvd) period
+# late. The weights assume no damping, which the gripper on its pole nearly has. zvd's extra
+# impulse makes it tolerate a pendulum length that is somewhat off.
+# {name: [(delay in periods, weight)]}
+INPUT_SHAPERS = {
+    'zv': [(0.0, 0.5), (0.5, 0.5)],
+    'zvd': [(0.0, 0.25), (0.5, 0.5), (1.0, 0.25)],
+}
+# Acceleration sink ('accelsink on|off|GAIN', saved as config.accel_sink_gain; 'on' and new
+# configs get this value, mirrored in config_loader). The gantry rises a little whenever it changes
+# lateral velocity, so this adds a downward velocity of GAIN times the magnitude of the lateral
+# acceleration being commanded (s, so (m/s) per (m/s^2)). The acceleration is that of the
+# shaped, limited velocity, without swing cancellation, averaged over ACCEL_SINK_WINDOW_S.
+ACCEL_SINK_GAIN_S = 0.07
+ACCEL_SINK_WINDOW_S = 0.1
 # The step names set_startup_sequence starts with, which is what an --auto_start robot did
 # before the sequence was configurable.
 DEFAULT_STARTUP_SEQUENCE = ('unpark', 'pick_and_place', 'park')
@@ -155,7 +187,9 @@ BUILTIN_VERBS = frozenset({
     'spincal', 'spin-recover', 'fingercal', 'eyelets', 'gripcards', 'stow', 'upright', 'swinglatency',
     'swinglatencycal', 'polecal', 'reset_wrist', 'spind', 'sync_timezone', 'pull_logs', 'fan',
     'untwist', 'setvar', 'savevar', 'spoollog', 'holdtension', 'tensionreg', 'findorigin', 'centerorigin',
-    'servograsp', 'servowatch', 'servocenter', 'servoloop', 'heighthold', 'grab-profile',
+    'servograsp', 'servowatch', 'servocenter', 'servoloop', 'heighthold', 'accellimit', 'inputshaping',
+    'accelsink',
+    'grab-profile',
     'feedback', 'zones',
 })
 # (seconds) how far a wrist record may be from a frame's capture time and still describe
@@ -559,6 +593,23 @@ class AsyncObserver:
         # the gantry velocity move_direction_speed last sent apart from the height hold's own
         # correction, after the speed limit and work area: what the gantry is being driven at
         self.drive_velocity = np.zeros(3)
+        # the sum of every velocity source but swing cancellation, as last sent after the
+        # acceleration limit, and when
+        self._accel_limited_vel = np.zeros(3)
+        self._accel_limited_t = time.monotonic()
+        self._accel_caught_up = True
+        # while above zero, input shaping is off whatever the config says. See suspend_input_shaping.
+        self._shaping_suspended = 0
+        # [(monotonic time, lateral velocity)] the shaper's input, each held until the next.
+        # The first entry is always at least one shaper length old.
+        self._shape_history = [(-np.inf, np.zeros(2))]
+        # re-sends the combined velocity while the limiter or shaper is still changing it
+        self._settle_task = None
+        # [(monotonic time, lateral velocity)] as sent, each held until the next; the first
+        # entry is always at least ACCEL_SINK_WINDOW_S old
+        self._sink_history = [(-np.inf, np.zeros(2))]
+        # (m/s) the downward velocity last added, <= 0
+        self._accel_sink_vz = 0.0
         self.local_models = local_models
         # ortho projection state - written by _ortho_worker thread, read by run_perception AI task
         self.ortho_event = threading.Event()
@@ -1148,6 +1199,161 @@ class AsyncObserver:
             self.height_hold_task.cancel()
         return was_running
 
+    @property
+    def gantry_accel_limit(self):
+        """Lateral gantry acceleration limit in m/s^2 from the config, None when off."""
+        return self.config.gantry_accel_limit or None
+
+    @property
+    def input_shaper(self):
+        """Name of the input shaper in use from INPUT_SHAPERS, None when off or suspended."""
+        name = self.config.input_shaper
+        if self._shaping_suspended or name not in INPUT_SHAPERS:
+            return None
+        return name
+
+    @property
+    def accel_sink_gain(self):
+        """Accel sink gain in seconds from the config, None when off."""
+        return self.config.accel_sink_gain or None
+
+    @contextlib.contextmanager
+    def suspend_input_shaping(self):
+        """Turn input shaping off for the duration. Swing cancellation tuning needs it off:
+        shaping is built to keep the gantry from exciting the swing, which is exactly what
+        inducing a test swing has to do."""
+        self._shaping_suspended += 1
+        self._reset_shaper(self._accel_limited_vel)
+        try:
+            yield
+        finally:
+            self._shaping_suspended -= 1
+            self._reset_shaper(self._accel_limited_vel)
+
+    async def set_gantry_accel_limit(self, limit):
+        """Limit gantry acceleration to limit m/s^2, or stop limiting it if None. Saved."""
+        self.config.gantry_accel_limit = limit or 0.0
+        self.save_config()
+        logger.info(f'Gantry acceleration limit {"off" if limit is None else f"{limit} m/s^2"}')
+        if limit is None:
+            # a ramp cut short would leave the gantry at a partial velocity until the next move
+            await self._send_combined_velocity()
+
+    async def set_input_shaper(self, name):
+        """Shape lateral gantry velocity with the named shaper from INPUT_SHAPERS, or stop if
+        None. Saved."""
+        self.config.input_shaper = name or 'off'
+        self.save_config()
+        if self._shaping_suspended:
+            logger.info('Input shaping is suspended for swing tuning; the new setting applies after')
+        logger.info(f'Input shaping {name or "off"}, period {self.pendulum.period:.3f}s')
+        self._reset_shaper(self._accel_limited_vel)
+        if name is None:
+            # a shaped transition cut short would leave the gantry at a partial velocity
+            await self._send_combined_velocity()
+
+    def _shaper_impulses(self):
+        """[(delay in seconds, weight)] of the current shaper."""
+        return [(d * self.pendulum.period, w) for d, w in INPUT_SHAPERS[self.input_shaper]]
+
+    def _reset_shaper(self, velocity):
+        """Treat velocity as having been the shaper's input forever, so its output is velocity."""
+        self._shape_history = [(-np.inf, np.array(velocity[:2], dtype=float))]
+
+    def _shape_input(self, target):
+        """target with its lateral part input shaped. The vertical part passes through."""
+        now = time.monotonic()
+        lateral = np.array(target[:2], dtype=float)
+        if not np.array_equal(lateral, self._shape_history[-1][1]):
+            self._shape_history.append((now, lateral))
+        impulses = self._shaper_impulses()
+        longest = impulses[-1][0]
+        # drop inputs that no delayed copy can reach any more
+        while len(self._shape_history) > 1 and self._shape_history[1][0] <= now - longest:
+            self._shape_history.pop(0)
+
+        def input_at(t):
+            for ts, v in reversed(self._shape_history):
+                if ts <= t:
+                    return v
+            return self._shape_history[0][1]
+
+        shaped = sum(w * input_at(now - d) for d, w in impulses)
+        if len(self._shape_history) > 1:
+            self._ensure_settle_task()
+        return np.array([shaped[0], shaped[1], target[2]])
+
+    async def set_accel_sink(self, gain):
+        """Sink the gantry by gain seconds times its lateral acceleration, or stop if None. Saved."""
+        self.config.accel_sink_gain = gain or 0.0
+        self.save_config()
+        logger.info(f'Acceleration sink {"off" if gain is None else f"gain {gain} s"}')
+        if gain is None and self._accel_sink_vz != 0.0:
+            await self._send_combined_velocity()
+
+    def _accel_sink(self, lateral):
+        """Downward velocity for sending lateral velocity now, from its acceleration over the
+        last ACCEL_SINK_WINDOW_S. Recorded even when off, so turning it on doesn't see a jump."""
+        now = time.monotonic()
+        lateral = np.array(lateral, dtype=float)
+        if not np.array_equal(lateral, self._sink_history[-1][1]):
+            self._sink_history.append((now, lateral))
+        start = now - ACCEL_SINK_WINDOW_S
+        while len(self._sink_history) > 1 and self._sink_history[1][0] <= start:
+            self._sink_history.pop(0)
+        if self.accel_sink_gain is None:
+            return 0.0
+        # the history holds only the one value from before the window starts
+        accel = (lateral - self._sink_history[0][1]) / ACCEL_SINK_WINDOW_S
+        vz = -self.accel_sink_gain * float(np.linalg.norm(accel))
+        if vz != 0.0:
+            self._ensure_settle_task()
+        return vz
+
+    def _reset_accel_sink(self):
+        self._sink_history = [(-np.inf, np.zeros(2))]
+        self._accel_sink_vz = 0.0
+
+    def _shaper_settled(self):
+        return self.input_shaper is None or len(self._shape_history) <= 1
+
+    def _ensure_settle_task(self):
+        if self._settle_task is None or self._settle_task.done():
+            self._settle_task = asyncio.create_task(self._run_settle())
+
+    def _limit_acceleration(self, target):
+        """target, with as much of the lateral change toward it as the acceleration limit allows
+        since the last send. The vertical component passes through. Starts the settle task when it
+        falls short."""
+        now = time.monotonic()
+        dt = min(now - self._accel_limited_t, GANTRY_ACCEL_MAX_DT_S)
+        self._accel_limited_t = now
+        change = target - self._accel_limited_vel
+        change[2] = 0.0
+        max_change = self.gantry_accel_limit * dt
+        norm = np.linalg.norm(change)
+        self._accel_caught_up = norm <= max_change
+        if self._accel_caught_up:
+            self._accel_limited_vel = np.array(target, dtype=float)
+        else:
+            self._accel_limited_vel = self._accel_limited_vel + change * (max_change / norm)
+            self._accel_limited_vel[2] = target[2]
+            self._ensure_settle_task()
+        return self._accel_limited_vel
+
+    async def _run_settle(self):
+        """Keep re-sending the combined velocity until the limiter and shaper have caught up
+        with the command, since a step command may be sent only once."""
+        try:
+            while ((self.gantry_accel_limit is not None and not self._accel_caught_up)
+                   or not self._shaper_settled() or self._accel_sink_vz != 0.0):
+                await asyncio.sleep(GANTRY_ACCEL_STEP_S)
+                await self._send_combined_velocity()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception('Gantry velocity settling failed')
+
     def _height_hold_paused(self):
         """Whether something other than driving owns the gantry's height right now: a motion
         task or seek sends its own line speeds, which a correction summed into them would
@@ -1213,14 +1419,16 @@ class AsyncObserver:
         the pendulum's resonant frequency.
         """
         direction = np.asarray(direction, dtype=float)
-        try:
-            for _ in range(cycles):
-                await self.move_direction_speed(direction, speed, downward_bias=0)
-                await asyncio.sleep(self.pendulum.half_period)
-                await self.move_direction_speed(-direction, speed, downward_bias=0)
-                await asyncio.sleep(self.pendulum.half_period)
-        finally:
-            self.slow_stop_all_spools()
+        # shaping would cancel the very swing this is pumping up
+        with self.suspend_input_shaping():
+            try:
+                for _ in range(cycles):
+                    await self.move_direction_speed(direction, speed, downward_bias=0)
+                    await asyncio.sleep(self.pendulum.half_period)
+                    await self.move_direction_speed(-direction, speed, downward_bias=0)
+                    await asyncio.sleep(self.pendulum.half_period)
+            finally:
+                self.slow_stop_all_spools()
 
     async def measure_pendulum_length(self, decay_s=None):
         """Measure what the gripper actually swings as, and report it against the config.
@@ -1468,6 +1676,11 @@ class AsyncObserver:
         return self.pendulum.trial_residual(ts, amps, aborted), aborted
 
     async def calibrate_swing_latency(self, progress_range=None, progress_name='Calibration'):
+        """Tune config.swing_latency, with input shaping off throughout. See _tune_swing_latency."""
+        with self.suspend_input_shaping():
+            return await self._tune_swing_latency(progress_range, progress_name)
+
+    async def _tune_swing_latency(self, progress_range=None, progress_name='Calibration'):
         """Tune config.swing_latency by finding the value that damps the swing best.
 
         A good latency drives the swing to nothing; a bad one leaves a steady
@@ -1766,6 +1979,37 @@ class AsyncObserver:
                 self.set_height_hold(parts[1] == 'on')
             else:
                 logger.warning(f'invalid heighthold command, expected "heighthold on|off": {item.action}')
+        if words and words[0] == 'accellimit':
+            # 'accellimit on|off|M_S2' limits gantry acceleration, at the default or given rate
+            arg = words[1] if len(words) == 2 else None
+            try:
+                limit = {'on': GANTRY_ACCEL_LIMIT_MPS2, 'off': None}[arg] if arg in ('on', 'off') else float(arg)
+            except (TypeError, ValueError):
+                logger.warning(f'invalid accellimit command, expected "accellimit on|off|M_S2": {item.action}')
+            else:
+                if limit is not None and limit <= 0:
+                    logger.warning(f'accellimit must be positive: {item.action}')
+                else:
+                    await self.set_gantry_accel_limit(limit)
+        if words and words[0] == 'inputshaping':
+            # 'inputshaping off|zv|zvd' shapes lateral gantry velocity to the pendulum's period
+            if len(words) == 2 and (words[1] == 'off' or words[1] in INPUT_SHAPERS):
+                await self.set_input_shaper(None if words[1] == 'off' else words[1])
+            else:
+                logger.warning(f'invalid inputshaping command, expected "inputshaping off|'
+                               f'{"|".join(INPUT_SHAPERS)}": {item.action}')
+        if words and words[0] == 'accelsink':
+            # 'accelsink on|off|GAIN' sinks the gantry in proportion to its lateral acceleration
+            arg = words[1] if len(words) == 2 else None
+            try:
+                gain = {'on': ACCEL_SINK_GAIN_S, 'off': None}[arg] if arg in ('on', 'off') else float(arg)
+            except (TypeError, ValueError):
+                logger.warning(f'invalid accelsink command, expected "accelsink on|off|GAIN": {item.action}')
+            else:
+                if gain is not None and gain < 0:
+                    logger.warning(f'accelsink gain must not be negative: {item.action}')
+                else:
+                    await self.set_accel_sink(gain)
         if words and words[0] == 'persondetector':
             # 'persondetector rfdetr|people' picks what the person locator runs until restart
             if len(words) == 2 and words[1] in ('rfdetr', 'people'):
@@ -2734,6 +2978,13 @@ class AsyncObserver:
             asyncio.create_task(client.slow_stop_spool())
         self.pe.record_commanded_vel(np.zeros(3))
         self.drive_velocity = np.zeros(3)
+        # a ramp still running would start the spools again
+        if self._settle_task is not None and not self._settle_task.done():
+            self._settle_task.cancel()
+        self._accel_limited_vel = np.zeros(3)
+        self._reset_shaper(np.zeros(3))
+        self._reset_accel_sink()
+        self._accel_caught_up = True
         # this stops the spools directly, bypassing move_direction_speed, so the stale
         # 'default' velocity must be cleared here too or it'll get summed back in the
         # next time anything (e.g. swing cancellation) triggers a combined move.
@@ -6096,11 +6347,6 @@ class AsyncObserver:
         If key is supplied, the resulting vector overwrites the last one with the same key
         Whenever one of the keys from the set that is being combined changes, all keys in the active set are summed and sent to the anchors.
         """
-        KINEMATICS_STEP_SCALE = 10.0 # Determines the size of the virtual step to calculate line speed derivatives
-
-        if starting_pos is None:
-            starting_pos = self.pe.gant_pos
-
         # when speed is not provided, use uvec as a velocity vector in m/s (mode used with lerobot)
         if speed is None:
             speed = np.linalg.norm(uvec)
@@ -6126,12 +6372,35 @@ class AsyncObserver:
         self.input_velocities[key] = (velocity, time.monotonic())
         # ensure this source contributes to the sum; stale sources expire lazily via TTL pruning.
         self.active_set.add(key)
+        return await self._send_combined_velocity(starting_pos)
+
+    async def _send_combined_velocity(self, starting_pos=None):
+        """Sum every active velocity source, apply the limits, and send the result to the lines."""
+        KINEMATICS_STEP_SCALE = 10.0 # Determines the size of the virtual step to calculate line speed derivatives
+
+        if starting_pos is None:
+            starting_pos = self.pe.gant_pos
+
         self._prune_input_velocities() # drop any source keys that have gone stale
-        # the key we just set is always fresh and in the active set, so the sum is guaranteed a 3-vector
-        total_velocity = np.sum([self.input_velocities[k][0] for k in self.active_set if k in self.input_velocities], axis=0)
-        # the same without the height hold's correction, which the hold integrates its target from
-        drive_velocity = sum((self.input_velocities[k][0] for k in self.active_set
-                              if k in self.input_velocities and k != HEIGHT_HOLD_VELOCITY_KEY), np.zeros(3))
+        def source_sum(keys):
+            return sum((self.input_velocities[k][0] for k in keys if k in self.input_velocities), np.zeros(3))
+        swing_velocity = source_sum([SWING_VELOCITY_KEY] if SWING_VELOCITY_KEY in self.active_set else [])
+        hold_velocity = source_sum([HEIGHT_HOLD_VELOCITY_KEY] if HEIGHT_HOLD_VELOCITY_KEY in self.active_set else [])
+        other_velocity = source_sum(self.active_set - {SWING_VELOCITY_KEY})
+        if self.gantry_accel_limit is not None:
+            other_velocity = self._limit_acceleration(other_velocity)
+        else:
+            # tracked while off too, so turning the limit on ramps from what is being sent
+            self._accel_limited_vel = other_velocity
+            self._accel_limited_t = time.monotonic()
+        if self.input_shaper is not None:
+            other_velocity = self._shape_input(other_velocity)
+        self._accel_sink_vz = self._accel_sink(other_velocity[:2])
+        sink_velocity = np.array([0.0, 0.0, self._accel_sink_vz])
+        total_velocity = other_velocity + swing_velocity + sink_velocity
+        # the same without the height hold's correction, which the hold integrates its target
+        # from, or the sink, which cancels drift rather than moving the target
+        drive_velocity = total_velocity - hold_velocity - sink_velocity
 
         # Determine the total requested speed before limits
         speed = np.linalg.norm(total_velocity)
@@ -6170,6 +6439,10 @@ class AsyncObserver:
                 drive_scale = 0.0
                 # line speeds come from new_pos, so it has to stop too
                 new_pos = starting_pos
+                # the gantry stopped, so leaving the block ramps up from rest
+                self._accel_limited_vel = np.zeros(3)
+                self._reset_shaper(np.zeros(3))
+                self._reset_accel_sink()
             else:
                 # what the zones took off, so height hold doesn't integrate motion that never happens
                 zone_correction = (new_pos - slid) * KINEMATICS_STEP_SCALE
