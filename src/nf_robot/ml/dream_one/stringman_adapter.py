@@ -40,7 +40,7 @@ import cv2
 import numpy as np
 
 from nf_robot.ml.dream_one.stringman_kinematics import (
-    BaseFrame, FINETUNE_VIDEO, FINGER_CLOSED_DEG, FINGER_OPEN_DEG, TCP_BELOW_GRIPPER_POSE_M, TCP_OFFSET,
+    BaseFrame, FINETUNE_VIDEO, FINGER_CLOSED_DEG, FINGER_OPEN_DEG, TCP_OFFSET,
     grip_from_finger, heading_from_rot6, parked_left, spin_for_jaw_heading, tcp_pose, wrap,
 )
 
@@ -65,7 +65,6 @@ WRIST_MIN_DEG, WRIST_MAX_DEG = 20.0, 1060.0  # stay inside the wrist's [0, 1080]
 KP_FINGER = 3.0            # 1/s, grip error to finger speed
 MAX_FINGER_DEG_S = 90.0    # the observer clamps to 90
 WORKSPACE_MARGIN_M = 0.3   # keep the gripper this far inside the anchors' polygon
-DEFAULT_MAX_Z = 1.0        # m, highest the gripper pose is sent (cap travel altitude)
 
 
 @dataclass
@@ -87,21 +86,23 @@ class Move:
 
 
 class Workspace:
-    """Where the gripper may be sent: inside the line attachment polygon, between floor and max_z."""
+    """Where the gripper may be sent: inside the line attachment polygon.
 
-    def __init__(self, corners_xy, z_lo, z_hi, margin=WORKSPACE_MARGIN_M):
+    Height is not limited, it is the model's to choose: the position estimate often reads low near the floor, so real grasps
+    close at an estimated fingertip z well below 0, and the model learned its targets from them."""
+
+    def __init__(self, corners_xy, margin=WORKSPACE_MARGIN_M):
         corners = np.asarray(corners_xy, dtype=np.float32)
         centroid = corners.mean(axis=0)
         order = np.argsort(np.arctan2(corners[:, 1] - centroid[1], corners[:, 0] - centroid[0]))
         self.polygon = corners[order].reshape(-1, 1, 2)
         self.margin = margin
-        self.z_lo, self.z_hi = z_lo, z_hi
 
     def inside_xy(self, p):
         return cv2.pointPolygonTest(self.polygon, (float(p[0]), float(p[1])), True) >= self.margin
 
     @classmethod
-    def from_telemetry(cls, anchor_poses, eyelets, max_z):
+    def from_telemetry(cls, anchor_poses, eyelets):
         """The observer's own work area: arpeggio anchors' direct-line eyelets and their indirect
         eyelets, or the four pilot anchors."""
         if eyelets:
@@ -113,8 +114,7 @@ class Workspace:
             corners = [position for _, position in anchor_poses]
         if len(corners) < 3:
             raise SystemExit(f"need at least 3 line attachment points for the work area, got {len(corners)}")
-        # the gripper pose's lowest is where the fingertips touch the floor
-        return cls(np.asarray(corners)[:, :2], TCP_BELOW_GRIPPER_POSE_M, max_z)
+        return cls(np.asarray(corners)[:, :2])
 
 
 class StringmanIK:
@@ -141,7 +141,6 @@ class StringmanIK:
         target = self.frame.to_room(xyz) - TCP_OFFSET
         if not ws.inside_xy(target):
             target[:2] = state.gripper_pos[:2]  # never aim out of the work area: hold horizontally
-        target[2] = np.clip(target[2], ws.z_lo, ws.z_hi)
         velocity = KP_POS * (target - state.gripper_pos)
         if next_xyz is not None and ws.inside_xy(target):
             # the rows are absolute targets 1/ROW_HZ apart as played
@@ -149,9 +148,6 @@ class StringmanIK:
         speed = float(np.linalg.norm(velocity))
         if speed > max_speed:
             velocity *= max_speed / speed
-        if (state.gripper_pos[2] <= ws.z_lo and velocity[2] < 0) or \
-                (state.gripper_pos[2] >= ws.z_hi and velocity[2] > 0):
-            velocity[2] = 0.0
 
         wrist_speed = 0.0
         heading_base = heading_from_rot6(rot6)
@@ -242,7 +238,7 @@ class Planner:
 class StringmanDream:
     """Stringman's side of the loop: telemetry and cameras in, CombinedMove out."""
 
-    def __init__(self, uri, live, finetuned, overhead_anchor, max_z, remote_stream_token=None):
+    def __init__(self, uri, live, finetuned, overhead_anchor, remote_stream_token=None):
         from nf_robot.ml.lerobot.stringman import StringmanLeRobot, StringmanConfig
         self.robot = StringmanLeRobot(
             StringmanConfig(uri, remote_stream_token=remote_stream_token, camera_mode="all_original"),
@@ -252,7 +248,6 @@ class StringmanDream:
         self.roles = FINETUNE_ROLES if finetuned else BASE_ROLES
         self.feeds = sorted({f for f in self.roles.values() if f is not None})
         self.overhead_anchor = overhead_anchor
-        self.max_z = max_z
         self.ik = None
 
     def connect(self, timeout_s=20.0):
@@ -270,11 +265,10 @@ class StringmanDream:
             raise SystemExit("no anchor poses or camera frames from the observer")
         poses = self.robot.anchor_poses
         frame = BaseFrame.from_overhead_anchor(poses[self.overhead_anchor])
-        workspace = Workspace.from_telemetry(poses, self.robot.anchor_eyelets, self.max_z)
+        workspace = Workspace.from_telemetry(poses, self.robot.anchor_eyelets)
         self.ik = StringmanIK(frame, workspace)
         print(f"base frame: origin {np.round(frame.origin, 3)} m, yaw {math.degrees(frame.yaw):.1f} deg")
-        print(f"work area corners: {np.round(workspace.polygon.reshape(-1, 2), 2).tolist()}, "
-              f"gripper z {workspace.z_lo:.3f} to {workspace.z_hi:.2f} m")
+        print(f"work area corners: {np.round(workspace.polygon.reshape(-1, 2), 2).tolist()}")
 
     def state(self):
         r = self.robot
@@ -344,21 +338,15 @@ class StringmanDream:
 class VelocityEMA:
     """Exponential moving average of the gantry velocity, time constant tau_s; tau_s 0 passes it through."""
 
-    def __init__(self, tau_s, workspace):
+    def __init__(self, tau_s):
         self.tau_s = tau_s
-        self.workspace = workspace
         self.value = np.zeros(3)
 
-    def __call__(self, move: Move, gripper_pos, dt):
+    def __call__(self, move: Move, dt):
         if self.tau_s <= 0:
             return move
         self.value = self.value + (move.velocity - self.value) * (dt / (self.tau_s + dt))
-        velocity = self.value.copy()
-        # the average remembers motion toward a z limit the IK has since stopped
-        ws = self.workspace
-        if (gripper_pos[2] <= ws.z_lo and velocity[2] < 0) or (gripper_pos[2] >= ws.z_hi and velocity[2] > 0):
-            velocity[2] = self.value[2] = 0.0
-        return Move(velocity=velocity, wrist_speed=move.wrist_speed, finger_speed=move.finger_speed)
+        return Move(velocity=self.value.copy(), wrist_speed=move.wrist_speed, finger_speed=move.finger_speed)
 
     def hold(self):
         """The gantry was told to stop: start again from rest."""
@@ -382,7 +370,7 @@ def run_episode(client, dream, stringman: StringmanDream, prompt, seconds, veloc
     next_tick = time.monotonic()
     last_print = 0.0
     last_row_at = 0.0  # when a row was last played
-    ema = VelocityEMA(velocity_ema_s, stringman.ik.workspace)
+    ema = VelocityEMA(velocity_ema_s)
     while end is None or time.monotonic() < end:
         fresh = stringman.frames_fresh()
         if fresh:
@@ -434,7 +422,7 @@ def run_episode(client, dream, stringman: StringmanDream, prompt, seconds, veloc
             ramp = min(1.0, (now - session_start) / RAMP_S)
             cap = RAMP_START_SPEED + ramp * (MAX_SPEED - RAMP_START_SPEED)
             state = stringman.state()
-            move = ema(stringman.ik.follow(state, xyz, rot6, grip, next_xyz, max_speed=cap), state.gripper_pos, row_s)
+            move = ema(stringman.ik.follow(state, xyz, rot6, grip, next_xyz, max_speed=cap), row_s)
             stringman.send(move)
             last_row_at = now
             if now - last_print > 1.0:
@@ -480,7 +468,6 @@ def main():
     parser.add_argument("--seconds", type=float, default=60.0, help="length of the episode")
     parser.add_argument("--overhead-anchor", type=int, default=0,
                         help="index in the anchor poses of the anchor carrying anchor_camera_0")
-    parser.add_argument("--max-z", type=float, default=DEFAULT_MAX_Z, help="highest gripper pose z sent, metres")
     parser.add_argument("--remote-stream-token", default=None)
     parser.add_argument("--row-hz", type=float, default=None,
                         help=f"rows played per second (default {ROW_HZ}, or {FINETUNE_ROW_HZ} for a fine-tune); a 48-row chunk lasts 48/row-hz s, which must outlast "
@@ -501,7 +488,7 @@ def main():
 
     import dream
 
-    stringman = StringmanDream(args.uri, args.live, finetuned, args.overhead_anchor, args.max_z,
+    stringman = StringmanDream(args.uri, args.live, finetuned, args.overhead_anchor,
                                args.remote_stream_token)
     stringman.connect()
     try:
