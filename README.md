@@ -186,6 +186,10 @@ To wind the anchor spools more slowly, give the speed as a fraction of normal, e
 
     /opt/robot/env/bin/qa-anchor-arp --wind-speed 0.5
 
+To build an anchor from motors that were used before, rather than ones with factory ids, run it in reuse mode. It asks for each motor to be plugged in alone and accepts any current motor id from 1 to 4:
+
+    /opt/robot/env/bin/qa-anchor-arp --reuse
+
 To update to the lastest nf_robot version in a component
 
     /opt/robot/env/bin/pip install --upgrade "nf_robot[pi]"

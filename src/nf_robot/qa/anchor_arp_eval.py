@@ -19,6 +19,7 @@ MOTOR_TYPE = "G6215"
 FEEDBACK_ID_REGISTER = 7  # MST_ID
 MOTOR_ID_REGISTER = 8  # ESC_ID
 MOTOR_ID_SCAN_RANGE = range(0x01, 0x11)  # motor id 0x00 is reserved and bricks the motor if set
+REUSE_ID_SCAN_RANGE = range(0x01, 0x05)  # ids a previously used motor may be on. never includes 0x00
 MOTOR_POWER_GPIO = 23  # MOSFET switching both motors' power on newer anchor hats. unconnected on older ones
 ANCHOR_MOTOR_TARGETS = [
     # (label, target motor_id, target feedback_id)
@@ -85,7 +86,7 @@ def scan_motors(controller, motor_type=MOTOR_TYPE, ids=MOTOR_ID_SCAN_RANGE, dura
 
 
 def configure_one_motor(controller, label, target_motor_id, target_feedback_id, motor_type=MOTOR_TYPE, attempts=3,
-                        found=None):
+                        found=None, ids=MOTOR_ID_SCAN_RANGE):
     """
     Prompt for a single motor to be connected, unless found (a scan_motors result)
     already shows exactly one motor, then write its feedback_id (MST_ID)
@@ -111,7 +112,7 @@ def configure_one_motor(controller, label, target_motor_id, target_feedback_id, 
     while True:
         if found is None:
             input(f"Plug in ONLY the {label} motor, then press Enter...")
-            found = scan_motors(controller, motor_type=motor_type)
+            found = scan_motors(controller, motor_type=motor_type, ids=ids)
         if len(found) == 1:
             current_motor_id, current_feedback_id = next(iter(found.items()))
             break
@@ -177,7 +178,7 @@ def configure_one_motor(controller, label, target_motor_id, target_feedback_id, 
         # enabled motor applies writes to RAM and ACKs the store, and only reverts on
         # the next power cycle. The disable above is what makes the commit reliable;
         # the power cycle prompt in ensure_motor_ids is what actually proves it.
-        verify = scan_motors(controller, motor_type=motor_type)
+        verify = scan_motors(controller, motor_type=motor_type, ids=ids)
         if len(verify) == 1 and target_feedback_id in verify.values():
             answering_id = next(iter(verify))
             print(f"  Set {label} motor to motor_id={target_motor_id}, feedback_id={target_feedback_id} "
@@ -309,6 +310,113 @@ def ensure_motor_ids(controller, motor_type=MOTOR_TYPE, targets=ANCHOR_MOTOR_TAR
             return
         time.sleep(0.5)
     raise RuntimeError(f"Motor IDs still incorrect after configuration. Expected {expected}, found {found}.")
+
+
+def scan_reused_motors(controller, expected_count, motor_type=MOTOR_TYPE, attempts=3):
+    """Scan the reuse id range, allowing a few tries for motors that are still booting."""
+    found = {}
+    for _ in range(attempts):
+        found = scan_motors(controller, motor_type=motor_type, ids=REUSE_ID_SCAN_RANGE)
+        if len(found) >= expected_count:
+            break
+        time.sleep(0.5)
+    return found
+
+
+def plug_in_with_power_off(prompt, settle_s=0.5):
+    """Prompt for a wiring change with motor power cut, since hot plugging a motor browns out the pi."""
+    set_motor_power(False)
+    input(prompt)
+    set_motor_power(True)
+    time.sleep(settle_s)
+
+
+def hard_power_cycle(controller, label, motor_type=MOTOR_TYPE, off_timeout_s=3.0):
+    """Power cycle the connected motor, checking that it really went off.
+
+    A motor still answering with the MOSFET open is on an older hat that cannot switch
+    motor power, so it has to be cycled by hand.
+    """
+    set_motor_power(False)
+    deadline = time.time() + off_timeout_s
+    while scan_motors(controller, motor_type=motor_type, ids=REUSE_ID_SCAN_RANGE, duration=0.2):
+        if time.time() > deadline:
+            set_motor_power(True)
+            print("  The motor still answers with its power switched off, so this hat cannot power cycle it.")
+            input(f"  Unplug the {label} motor, wait 5 seconds, plug it back in, then press Enter...")
+            time.sleep(0.5)
+            return
+    power_cycle_motors()
+
+
+def configure_reused_motor(controller, label, target, previous, motor_type=MOTOR_TYPE, attempts=3):
+    """
+    Prompt for one motor, whatever id in REUSE_ID_SCAN_RANGE it is on, and set it to
+    target, a (motor_id, feedback_id). The ids are confirmed after a hard power cycle,
+    which is what proves they were committed to flash.
+
+    previous is the (label, target) of the motor configured before this one, or None.
+    """
+    prompt = f"Plug in ONLY the {label} motor, with any other motor unplugged, then press Enter..."
+    while True:
+        plug_in_with_power_off(prompt)
+        found = scan_reused_motors(controller, 1, motor_type=motor_type)
+        if not found:
+            print(f"  No motor detected on ids {REUSE_ID_SCAN_RANGE[0]} to {REUSE_ID_SCAN_RANGE[-1]}. "
+                  "Check its power and CAN connections.")
+            continue
+        if len(found) > 1:
+            print(f"  Found more than one motor (ids {sorted(found)}).")
+            continue
+        # Forgetting to swap motors would give the previous motor this one's ids.
+        if previous and next(iter(found.items())) == previous[1]:
+            if input(f"  This motor has the ids just given to the {previous[0]} motor. Are you sure it is "
+                     f"the {label} motor, and the {previous[0]} motor is unplugged? y/n").strip().lower() != 'y':
+                continue
+        break
+
+    motor_id, feedback_id = target
+    print(f"  Found the {label} motor on motor_id={next(iter(found))}.")
+    for _ in range(attempts):
+        if found == {motor_id: feedback_id}:
+            break
+        configure_one_motor(controller, label, motor_id, feedback_id, motor_type=motor_type,
+                            found=found or None, ids=REUSE_ID_SCAN_RANGE)
+        print(f"  Power cycling the {label} motor...")
+        hard_power_cycle(controller, label, motor_type=motor_type)
+        found = scan_reused_motors(controller, 1, motor_type=motor_type)
+    if found != {motor_id: feedback_id}:
+        raise RuntimeError(f"The {label} motor did not keep its ids through a power cycle after {attempts} attempts. "
+                           f"Expected {{{motor_id}: {feedback_id}}}, found {found}.")
+    print(f"  {label} motor confirmed on motor_id={motor_id}, feedback_id={feedback_id}.")
+
+
+def assign_reused_motor_ids(controller, motor_type=MOTOR_TYPE, targets=ANCHOR_MOTOR_TARGETS):
+    """
+    Set the ids of motors that may already have been configured for something else. Each is
+    connected alone, because two motors sharing an id answer as one and cannot be told apart.
+    """
+    expected = {motor_id: feedback_id for _, motor_id, feedback_id in targets}
+    print("Reuse mode: motors are identified one at a time, whatever ids they are on now.")
+    try:
+        previous = None
+        for label, motor_id, feedback_id in targets:
+            target = (motor_id, feedback_id)
+            configure_reused_motor(controller, label, target, previous, motor_type=motor_type)
+            previous = (label, target)
+
+        plug_in_with_power_off("Plug in both motors, then press Enter...")
+        found = scan_reused_motors(controller, len(expected), motor_type=motor_type)
+        while found != expected:
+            print(f"  Expected motors {expected}, found {found} (motor_id: feedback_id).")
+            if input("  Check the connections and try again? y/n").strip().lower() != 'y':
+                raise RuntimeError(f"Motor IDs incorrect. Expected {expected}, found {found}.")
+            plug_in_with_power_off("Plug in both motors, then press Enter...")
+            found = scan_reused_motors(controller, len(expected), motor_type=motor_type)
+        print("Motor IDs confirmed correct.")
+    finally:
+        # pinctrl leaves the pin driven, so quitting at a prompt would leave the motors dead.
+        set_motor_power(True)
 
 
 def power_cycle_motors(off_s=0.5, settle_s=0.5):
@@ -537,6 +645,10 @@ def main():
     parser.add_argument('--wind-speed', type=positive_float, default=1.0, metavar='FRACTION',
                         help='Winding speed as a fraction of normal (%(default)s = '
                              f'{WIND_MAX_REV_PER_S:g} rev/s), e.g. 0.5 for half speed')
+    parser.add_argument('--reuse', action='store_true',
+                        help='Set up motors that are not fresh from the factory. Prompts for each motor to be '
+                             f'plugged in alone and accepts any current motor id from {REUSE_ID_SCAN_RANGE[0]} '
+                             f'to {REUSE_ID_SCAN_RANGE[-1]}')
     args = parser.parse_args()
 
     # The cranebot service grabs the can bus and camera, so it must be stopped first.
@@ -546,7 +658,10 @@ def main():
     print('Setting up can bus interface')
     controller = DaMiaoController(channel="can0", bustype="socketcan")
 
-    ensure_motor_ids(controller)
+    if args.reuse:
+        assign_reused_motor_ids(controller)
+    else:
+        ensure_motor_ids(controller)
 
     # prepare to wind line on each motor.
     lower_motor = controller.add_motor(motor_id=0x01, feedback_id=0x01, motor_type=MOTOR_TYPE)
