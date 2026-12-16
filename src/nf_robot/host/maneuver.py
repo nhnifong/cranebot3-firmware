@@ -84,8 +84,10 @@ class MotionResult:
     name: str                   # the task's coroutine name, e.g. 'seek_goal'
     owner: str | None           # the maneuver it belonged to, None for the observer's own
     outcome: str                # 'finished', 'cancelled', 'failed', or 'refused'
-    # why it was cancelled or refused: 'stopped', 'replaced', 'tension', 'marker', 'removed',
-    # 'parked', or None when nothing recorded a reason (shutdown, a cancel from inside the task)
+    # why it was cancelled or refused: 'stopped', 'replaced', 'tension', 'marker', 'derail',
+    # 'disconnected', 'removed', 'parked', 'person' (the dodge maneuver lifted the gantry away
+    # from someone), 'shutdown', or None when nothing recorded a reason (a cancel from inside
+    # the task)
     reason: str | None
     message: str                # the same in plain language, for a person or an agent
     started_at: float
@@ -95,7 +97,15 @@ class MotionResult:
 
     @property
     def safety_trip(self):
-        return self.reason in ('tension', 'marker')
+        return self.reason in ('tension', 'marker', 'derail')
+
+
+class SwingCalibration(NamedTuple):
+    """The config that swing cancellation works from."""
+    frame_room_spin: float
+    swing_latency: float
+    pole_type: common.PoleType
+    verified: bool              # whether cancellation was seen to damp with it
 
 
 class RunningMotion(NamedTuple):
@@ -196,6 +206,10 @@ class Maneuver:
     def on_motion_task_done(self, result):
         """Any motion task ended or was refused, whoever owned it. result is a MotionResult."""
 
+    def on_agent_report(self, source, kind, image, fields):
+        """A maneuver named `source` reported something for an agent watching the robot,
+        with ob.report_to_agent. image is an RGB frame or None."""
+
     def on_safety_event(self, kind, message):
         """A safety monitor acted. kind is 'over_tension' or 'marker'. Comes whether or not
         a motion task was running; one that was aborted also gets its MotionResult."""
@@ -245,11 +259,19 @@ class Maneuver:
         return f'{MANEUVER_KEY_PREFIX}{self.name}' + (f':{sub}' if sub else '')
 
     def progress(self, percent, action):
+        # the UI has room for one popup, so its own at 100% would replace a notify
         self.ob.send_ui(operation_progress=telemetry.OperationProgress(
-            percent_complete=percent, name=self.title or self.name, current_action=action))
+            percent_complete=percent, name=self.title or self.name, current_action=action,
+            suppress_completion_popup=True))
 
     def finish(self, action=''):
+        """Clear the progress bar. Shows nothing; notify if the person needs to know."""
         self.progress(100.0, action)
+
+    def report(self, kind, image=None, **fields):
+        """Send an agent watching the robot a report from this maneuver, with an optional
+        RGB image. It arrives as an event in the MCP bridge's wait and get_events."""
+        self.ob.report_to_agent(self.name, kind, image=image, **fields)
 
     def notify(self, message):
         self.ob.send_ui(pop_message=telemetry.Popup(message=message))

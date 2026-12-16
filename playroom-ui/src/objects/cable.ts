@@ -8,7 +8,9 @@ export class Cable {
     // Define resolution
     private divisions: number;
 
-    constructor(scene: THREE.Scene, color: number = 0x333333) {
+    static readonly DEFAULT_COLOR = 0x333333;
+
+    constructor(scene: THREE.Scene, color: number = Cable.DEFAULT_COLOR) {
         // Setup reusable objects
         this.curve = new THREE.QuadraticBezierCurve3();
         this.geometry = new THREE.BufferGeometry();
@@ -28,6 +30,10 @@ export class Cable {
         this.geometry.setFromPoints(zeros);
         
         scene.add(this.mesh);
+    }
+
+    setColor(color: number) {
+        (this.mesh.material as THREE.LineBasicMaterial).color.setHex(color);
     }
 
     /**

@@ -2,14 +2,16 @@
 
 The robot works through the queue on its own, and an agent watching it adds jobs and changes
 where a carried item goes without stopping it. An item is carried on the assumption that the
-grasp got what the job expected, so the agent looks at the gripper image while the robot is
-already on its way, and redirects only if the grasp got something else.
+grasp got what the job expected. After every grasp attempt the agent gets a 'grasp' report
+with a palm camera image, while the robot is already on its way, and redirects (cleanto) if
+the grasp got something else, or abandons the carry (cleanempty) if the hand is empty.
 
     cleandest pit -1.5 -1.75 1.0 0.4       a big target: open on the fly inside the circle
     cleandest bin 0.66 -0.04 0.6           a small target: center, descend, then open
     cleanadd 0.2,0.3,pit -0.1,0.5,bin      queue jobs
     clean                                  run the queue as the motion task
     cleanto bin                            send what is being carried somewhere else
+    cleanempty [retry]                     the hand is empty: stop carrying, maybe requeue
 
 See "Clearing a floor" in mcp_bridge/GUIDE.md.
 """
@@ -75,6 +77,10 @@ class FloorClean(Maneuver):
         self.last_cal = 0.0
         self.stats_path = None
         self.rows = []
+        # grasp attempts reported so far, numbering the reports
+        self.grasps = 0
+        # set by cleanempty while carrying: 'drop' or 'retry'
+        self.abandon = None
 
     @verb('cleandest')
     async def set_dest(self, name, x, y, z, radius='-', wrist='-'):
@@ -131,6 +137,17 @@ class FloorClean(Maneuver):
         self.dest = dest
         return dict(dest=dest)
 
+    @verb('cleanempty')
+    async def empty(self, retry=''):
+        """The grasp report shows an empty hand: stop carrying, open, and go on to the next
+        job. With 'retry', queue the job again. Ignored once the item can't be redirected."""
+        if retry not in ('', 'retry'):
+            raise ValueError(f"expected nothing or 'retry', got {retry!r}")
+        if not self.can_redirect:
+            return dict(ignored='nothing is being carried that can still be abandoned')
+        self.abandon = retry or 'drop'
+        return dict(abandon=self.abandon)
+
     @verb('cleanstats')
     async def stats(self):
         """Totals for the jobs run since the observer started."""
@@ -186,19 +203,66 @@ class FloorClean(Maneuver):
             row['attempts'] += 1
             angle, pad = self.ob.finger_angle(), self.ob.finger_pad_voltage() or 0
             row['finger'], row['pad'] = round(angle, 1), round(pad, 3)
+            outcome = 'held' if held else 'missed'
             if held and not job['trust'] and angle > EMPTY_FINGER_ANGLE and pad < EMPTY_PAD_VOLTAGE:
                 row['rejected_holds'] += 1
-                await self.ob.set_finger_angle(OPEN_BETWEEN_TRIES_ANGLE)
+                outcome = 'rejected as empty'
                 held = False
+            last_try = row['attempts'] >= job['tries']
+            self._report_grasp(job, row, outcome, angle, pad, last_try)
             if held:
                 row['grasped_at'] = self.ob.gripper_position().round(2).tolist()
                 return True
+            if outcome == 'rejected as empty':
+                await self.ob.set_finger_angle(OPEN_BETWEEN_TRIES_ANGLE)
         return False
 
+    def _report_grasp(self, job, row, outcome, angle, pad, last_try):
+        """Send the agent a 'grasp' report with a palm image, without holding up the carry."""
+        self.grasps += 1
+        grasp = self.ob.last_grasp() or {}
+        if outcome == 'held':
+            next_step = f'carrying to {self.dest}; cleanto to redirect, cleanempty if empty'
+        elif last_try:
+            next_step = 'giving up on this job'
+        else:
+            next_step = 'trying this job again'
+        fields = dict(
+            grasp=self.grasps, outcome=outcome, next=next_step,
+            job=dict(x=job['x'], y=job['y'], dest=job['dest']),
+            dest=self.dest, attempt=row['attempts'], tries=job['tries'],
+            finger_angle=round(angle, 1), pad_voltage=round(pad, 3),
+            target_force=round(self.ob.grip_target_force(), 3),
+            reason=grasp.get('reason'), evidence=grasp.get('evidence'),
+            servo_attempts=grasp.get('attempts'),
+            position=self.ob.gripper_position().round(2).tolist(),
+            queued=len(self.jobs))
+
+        async def send():
+            try:
+                _, frame = await self.ob.gripper_capture(timeout=2.0)
+            except Exception:
+                logger.exception('gripper capture for the grasp report failed')
+                frame = None
+            self.report('grasp', image=frame, **fields)
+
+        self.spawn(send(), name=f'floorclean grasp report {self.grasps}')
+
     async def _deliver(self, row):
-        """Carry to self.dest, which cleanto can change on the way, and let go."""
+        """Carry to self.dest, which cleanto can change on the way, and let go. False if the
+        agent abandoned the carry with cleanempty."""
         started = time.time()
+        self.abandon = None
         while True:
+            if self.abandon:
+                # the agent saw an empty hand: let go of whatever is there and move on
+                self.can_redirect = False
+                row['abandoned'] = self.abandon
+                await self.ob.set_finger_angle(OPEN_ANGLE)
+                if self.abandon == 'retry':
+                    self.jobs.append(row['job'])
+                row['carry_s'] = time.time() - started - row['cal_s']
+                return False
             dest = self.dest
             d = self.dests[dest]
             if 'wrist' in d:
@@ -228,11 +292,12 @@ class FloorClean(Maneuver):
                 break
         row['dest'] = dest
         row['carry_s'] = time.time() - started - row['cal_s']
+        return True
 
     @verb('clean', motion=True)
     async def clean(self):
-        """Work through the queue until it has stayed empty a while. Reports each grasp as a
-        log event; jobs can be added and items redirected while this runs."""
+        """Work through the queue until it has stayed empty a while. Sends the agent a grasp
+        report after every attempt; jobs can be added and items redirected while this runs."""
         done = 0
         idle_since = None
         try:
@@ -257,8 +322,10 @@ class FloorClean(Maneuver):
                         self.can_redirect = True
                         logger.info('HELD at %s bound for %s finger %s pad %s',
                                     row['grasped_at'], self.dest, row['finger'], row['pad'])
-                        await self._deliver(row)
-                        done += 1
+                        if await self._deliver(row):
+                            done += 1
+                        else:
+                            row['held'] = False
                     else:
                         logger.info('MISS %s,%s after %d attempts',
                                     self.job['x'], self.job['y'], row['attempts'])

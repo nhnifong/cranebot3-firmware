@@ -147,7 +147,13 @@ class TestArpAnchorClient(unittest.IsolatedAsyncioTestCase):
         asyncio.create_task(self.server_ws.send(json.dumps({'spool0': linerecord})))
         await asyncio.sleep(0.1)
         # anchor_num=1, spool 0 -> line_number = 1*2+0 = 2
-        np.testing.assert_array_almost_equal(self.datastore.anchor_line_record[2].getLast(), linerecord[-1])
+        stored = self.datastore.anchor_line_record[2].getLast()
+        np.testing.assert_array_almost_equal(stored[1:], linerecord[-1][1:])
+        # The stamps are from a clock decades behind this one, as far as the client can
+        # tell, so they arrive converted to host time: the newest record lands at about
+        # the moment it was received.
+        self.assertAlmostEqual(stored[0], linerecord[-1][0] - self.ac.clock.offset)
+        self.assertLess(abs(stored[0] - time.time()), 1.0)
         await self.clientTearDown()
 
     async def test_abnormal_disconnect(self):

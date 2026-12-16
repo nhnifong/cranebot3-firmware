@@ -24,6 +24,14 @@ How to open the UI pointed at a robot on your local network.
 - or your system package manager, macOS: `brew install node`; Linux
   (Debian/Ubuntu): `sudo apt install nodejs npm`; other distros' equivalents.
 
+**Git LFS**: the 3D models and icons under `public/assets/playroom/` are
+LFS objects. Without git-lfs the checkout holds small pointer files instead,
+and the scene renders placeholder wireframe boxes. Install git-lfs
+(`brew install git-lfs` / `sudo apt install git-lfs`), then from the repo:
+
+    git lfs install
+    git lfs pull
+
 **Setup and run**, from this directory (`playroom-ui/`),
 
     npm install

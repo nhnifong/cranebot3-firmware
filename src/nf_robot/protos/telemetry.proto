@@ -357,6 +357,11 @@ message TaskStatus {
   optional nf.common.RoutePoint route_destination = 3;
 }
 
+// Every keep out and keep in zone in the robot's config. Always sent whole, possibly empty.
+message ZoneList {
+  repeated nf.common.Zone zones = 1;
+}
+
 // One or more log lines forwarded over telemetry
 message Logs {
   repeated string line = 1;
@@ -394,6 +399,7 @@ message TelemetryItem {
     DriverSlotStatus driver_slot_status = 27; // only sent from control plane, and only to one UI
     ParkingState parking_state = 28;
     MotionTaskStatus motion_task_status = 29;
+    ZoneList zones = 30;
   }
 
   // If set, the Control Plane will cache this item using this string as the key.

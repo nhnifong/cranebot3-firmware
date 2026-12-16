@@ -16,7 +16,7 @@ This is a real machine in a real room, often a home. Read **Safety** before you 
 - **Don't answer popups for the user.** `answer_popup` exists so you can act on what the user tells you. A popup usually asks a person to confirm something physical, such as "are the cards on the floor?". Ask the user.
 - **The robot refuses to move while parked on its hook.** Ask the user before unparking (`run_command('UNPARK')`).
 - **Some commands are left to the person.** Shutdown and firmware updates are refused here. They are for the user to run from the UI.
-- **People and children may come into the work area.** Watch the frames for hands and feet, and stop when someone is reaching in. They are used to the robot, though, and it is fairly harmless and slow.
+- **People and children may come into the work area.** Watch the frames for hands and feet, and stop when someone is reaching in. They are used to the robot, though, and it is fairly harmless and slow. With the person locator on, the robot also dodges people on its own; see "When a person comes near: dodges".
 
 ## Coordinates and units
 
@@ -40,7 +40,7 @@ Most sessions are some version of "put the things on the floor into containers".
 2. **Look** with `get_images` (ortho plus the anchor cameras) to find the containers and the items.
 3. **Get a fix on every container with `findbasket` before picking anything up** (see "Getting a fix on drop points"). Ortho guesses are not accurate enough to drop into a container.
 4. **Set up `floorclean`**: one `cleandest` per container, at the fix converted to a gripper position, then `cleanadd` a job per item from the ortho.
-5. **Run `clean`** and follow it with `wait(until='event', snapshot='gripper')`, redirecting with `cleanto` only when a grasp got something unexpected. Keep the queue topped up.
+5. **Run `clean`** and follow it with `wait(until='event')`. Every grasp attempt sends a `grasp` report with a palm image (see "Checking every grasp"). Look at each one, redirect with `cleanto` when it got something unexpected, and abandon the carry with `cleanempty` when the hand is empty. Keep the queue topped up.
 
 The rest of this guide explains each piece. "Clearing a floor" has the lessons from long sessions.
 
@@ -77,14 +77,18 @@ Every result has an `outcome`, a `reason` and a plain-language `message`:
 |---|---|---|---|
 | finished | | It ran to the end. `value` is what it returned. | |
 | failed | | It raised. `error` holds the traceback; lines in your own code show as `<agent_maneuvers.NAME>` or `<agent_scripts.script_N>`. | Fix the code and load it again. |
-| cancelled | stopped | `stop` or the UI's stop button. | If it wasn't you, a person stopped it. Ask why before retrying. |
+| cancelled | stopped | A stop. The message says whose: `the agent's stop tool` is you, `the stop button in the UI` is a person, and a power-off request or firmware update is the user doing maintenance. | If it wasn't you, a person stopped it. Ask why before retrying. |
 | cancelled | replaced | Another motion task started. | Normal if you started it. |
 | cancelled | tension | **Safety trip.** A line went over the safe tension. The motors were put into a damped mode for 1 s to relax it. | The move pulled against something, or went too far toward an edge or the floor. Look at an image and the line tensions, then try a gentler move. Don't just retry. |
 | cancelled | marker | **Safety trip.** The anchor cameras lost track of the gantry marker, or saw it in two places, during a task that needs it. | Tell the user. Something may be blocking the cameras. |
+| cancelled | derail | **Safety trip.** A spool looks like it lost its line: it was told to pay out and could not. The message names the anchor and spool. | Stop and tell the user. The line has to be re-seated by hand. Don't move. |
+| cancelled | disconnected | A component (anchor or gripper) dropped off the network. The message names it. | Watch for a `component` event saying it is back, and tell the user if it doesn't return. |
+| cancelled | shutdown | The observer process is exiting. | Your connection is about to go too. |
 | cancelled | removed | You unloaded or reloaded the maneuver that owned it. | |
+| cancelled | person | **Dodge.** Someone came near the gripper and the gantry was lifted out of the way. | See "When a person comes near: dodges". |
 | refused | parked | The robot is on its parking hook. | Ask the user about unparking. |
 
-`safety_trip` is true for `tension` and `marker`. Safety monitors also file `safety` events when they act, even when no task was running or the task ran on.
+`safety_trip` is true for `tension`, `marker` and `derail`. Safety monitors also file `safety` events when they act, even when no task was running or the task ran on.
 
 **`get_events(since)`** is the full log. It holds:
 
@@ -94,8 +98,37 @@ Every result has an `outcome`, a `reason` and a plain-language `message`:
 - `progress` (the progress bar a maneuver drives)
 - `component` (connections coming and going)
 - `log` (every warning or error, and INFO logs from your own code)
+- `report` (what a maneuver sent you with `self.report(kind, image=..., **fields)`, such as floorclean's `grasp` report). A report's image follows the reply, after a line naming the event's `seq`; a reply carries the newest 6.
 
 Pass back `next_event_seq` to get only what is new.
+
+### When a person comes near: dodges
+
+Automatic dodging is off unless the user turns it on with the `autododge on` debug command; it is still being tested. While it is on, anyone who comes within 0.75 m of the gripper makes the robot **dodge**. It cancels whatever motion task is running, yours or a maneuver's, and lifts the gantry to 1.83 m (6 ft), but no higher than 30 cm below the lowest pull point, and short of any keep out zone. It never dodges while parked, and it does not dodge again while a dodge runs or while the gantry is still as high as the last one took it. It does not come back down or restart anything. That is left to you. **Expect this to happen now and then in a home.** It is not a fault.
+
+You see two things. The cancelled task's result has reason `person`, and just before it a `report` event of kind `dodge` gives the positions to go back to:
+
+```
+wait(until="motion_done", timeout=60)
+  -> {"motion_results": [{"name": "clean", "owner": "floorclean", "outcome": "cancelled",
+        "reason": "person", "safety_trip": false,
+        "message": "Clean was cancelled after 212.4 s because a person came within 0.61 m of the gripper and the gantry dodged upward from (0.42, -0.87, 0.95).", ...}],
+      "events": [{"seq": 1841, "kind": "report", "source": "dodge", "report": "dodge",
+        "cancelled_task": "clean", "cancelled_owner": "floorclean",
+        "gantry_start": [0.4213, -0.8731, 0.9502], "gripper_start": [0.4198, -0.8702, 0.4031],
+        "person_position": [0.9104, -0.5233, 0.0], "person_distance_m": 0.6083,
+        "dodge_gantry_z": 1.8288, "has_image": false, ...}],
+      "motion_task": {"name": "dodge", "owner": "dodge", "running_s": 0.1}, ...}
+```
+
+`cancelled_task` is null if nothing was running. The dodge is itself a motion task, still rising when your wait returns, so `wait(until="motion_done")` again before you move. Another dodge can follow while someone is still nearby. The watcher acts on each new sighting, at most about twice a second.
+
+What to do, unless the user has told you otherwise:
+
+1. **Look.** `get_images` with the anchor cameras and the ortho. Find the person and where they are relative to the gripper and to where you were working.
+2. **Wait for the area to clear.** `wait(until="seconds", timeout=10)` and look again until nobody is near `gripper_start`. The user may tell you to carry on with people present, or to stop and ask. Do what they said.
+3. **Go back.** `move_to(*gantry_start, frame="gantry")` returns to where the dodge started.
+4. **Restart what was cancelled.** Run the same verb or command again. A maneuver starts over from its beginning, not where it left off. Check `get_state` for whether the hand is holding something, because it may have been mid-carry. `floorclean` drops the job it was working on when cancelled, so `cleanadd` that item again (or `cleanempty` if the hand is empty).
 
 ## Seeing
 
@@ -190,9 +223,11 @@ run_verb('cleandest pit -1.5 -1.75 1.0 0.4')       # big target: opens on the fl
 run_verb('cleandest bin 0.66 -0.04 0.6')           # small target: centers, descends, then opens
 run_verb('cleanadd 0.2,0.3,pit -0.1,0.5,bin')      # queue jobs
 run_verb('clean')                                  # start; returns at once
-wait(until='event', timeout=60, snapshot='gripper')
-  -> a log event "HELD at [...] bound for pit ...", with the gripper image of what it got
+wait(until='event', timeout=60)
+  -> a report event: grasp 1, outcome 'held', next 'carrying to pit ...', pad, finger, reason,
+     followed by the palm image taken just after the grasp
 run_verb('cleanto bin')                            # only if the grasp got something else
+run_verb('cleanempty retry')                       # only if the image shows an empty hand
 ```
 
 | Verb | What it does |
@@ -201,17 +236,41 @@ run_verb('cleanto bin')                            # only if the grasp got somet
 | `cleandest NAME X Y Z [RADIUS] [WRIST]` | Sets a place to let go, as a gripper position (a `findbasket` fix minus `pole_offset`). Use `-` to skip the radius. A wrist angle turns the wrist first, to line long items up with a container. |
 | `cleanadd JOB ...` | Queues jobs, also during `clean`. A job is `x,y,dest[,tries,wander,hover,trust]`, with empty fields for the defaults (2 tries, 0.5 m wander, 0.55 m hover). |
 | `cleanto NAME` | Changes where the carried item goes, without stopping. |
+| `cleanempty [retry]` | The hand is empty: stops the carry, opens, and goes on to the next job. `retry` queues the job again. Refused once the item can no longer be redirected. |
 | `cleanclear`, `cleanshow` | Empties the queue, or shows it with the current job and destinations. |
 | `cleanstats` | Totals for jobs, grasp attempts and time per phase, and the path of the per-job log. |
 
 - **Order is chosen for you.** The next job is the one with the least travel from the gripper, through the item, to its container.
-- **Expect `wait(until='event')` to be how you follow it.** Pass the `next_event_seq` from the last reply as `since`, or an event that arrived between calls can be missed.
-- **Assume the grasp got what you queued.** It carries at once; look at the snapshot while it flies, and redirect only if it grabbed something unexpected.
+- **Follow it with `wait(until='event')`.** Each grasp report comes as an event. Pass the `next_event_seq` from the last reply as `since`, or an event that arrived between calls can be missed.
+- **It carries at once; look at the snapshot while it flies.** Redirect only if it grabbed something unexpected.
 - **Redirect fast, or not at all, on short carries.** A carry can take only a few seconds, and an agent turn takes 4-15 s. `cleanto` is refused once the gripper has started down over a small target, and the redirect is lost if the item has been released. Set the likely destination in the job to begin with.
 - **Check redirects with a script.** `run_verb` does not return a non-motion verb's value, so `cleanto` gives no sign of whether it was accepted. Read the maneuver's state from `run_script(motion=False)`.
 - **Near an on-the-fly target, don't let the servo choose.** Items grabbed beside the ball pit landed in it before a redirect could arrive (a booklet, a fabric item, a toy phone). Near the pit, queue only what is clearly a ball, with a wander of about 0.25 and a lower hover. Don't queue items against the rim either: the gripper can grab the rim and tip the pit over.
 - **Flag thin items `trust`.** A rubber glove or a sock can close the fingers past the "closed on nothing" check. `trust` keeps the hold, at the cost of sometimes carrying nothing, so look at the image.
 - **Coordinates are starting points.** A grasp often gets a neighbor within `wander`, so refresh the queue from a new ortho view as it empties, and clear jobs whose items have gone. A miss costs 15-60 s.
+
+### Checking every grasp
+
+Look at what every grasp got, not only the ones that seem suspicious. A grasp can report a hold with nothing in it, pick up two items where you queued one, or get a neighbor of a different type. In one sorting run, the first grasp was a false hold and the second picked up two markers, and neither was noticed until the user asked. Keep a tally per grasp (job, what the image shows, where it went) so the counts per destination stay right, and re-survey when a grasp takes an item other than its job's, since that job's coordinates are now stale.
+
+After every grasp attempt, held or not, floorclean sends a `report` event with `report: 'grasp'` and the palm image taken just after it:
+
+| Field | Meaning |
+|---|---|
+| `grasp` | Counts the reports, to keep your tally against. |
+| `outcome` | `held` (now carrying), `missed`, or `rejected as empty` (fingers shut on low pad pressure; not checked for `trust` jobs). |
+| `next` | What the robot is doing now: carrying to a destination, trying the job again, or giving up on it. |
+| `job`, `dest`, `attempt`, `tries` | The job, where a held item is going, and which attempt this was. |
+| `pad_voltage`, `finger_angle`, `target_force` | Pad pressure held, finger angle (90 closed), and the grip force the fingers were told to hold. |
+| `reason`, `evidence`, `servo_attempts` | Why the visual servo's last approach ended, what its grip tests found, and how many approaches it made. |
+
+The robot doesn't wait for you: a held item is already on its way. Look at the image and decide:
+
+- **Got what the job expected:** do nothing.
+- **Got something else, or two items of another type:** `cleanto` the right destination at once.
+- **Empty hand:** `cleanempty retry` to queue the job again, or `cleanempty` if the item has gone. The fingers open where the gripper is, so if the image is ambiguous, let the carry finish instead.
+
+The reply's `next_event_seq` goes in the next `wait` as `since`. A report's image is taken after the servo lifts, so a small item can be hidden by the fingers; judge it with the pad voltage too.
 
 Measured on one cluttered playroom: about 66 items in 45 minutes, a median cycle of 26 s into a ball pit and 32 s into a bin, with 56% of the time spent in the grasp.
 
@@ -339,7 +398,7 @@ Scripts are good for one-off measurements. For anything you will run more than o
 - **Code tools refused:** the user started the server without `--mcp_allow_code`. Ask them whether they want to enable it.
 - **A command did nothing:** look at `get_events` for a `log` warning, and at `last_motion_result` in `get_state`.
 - **Hang position desync:** if positions look wrong (an image shows the gripper somewhere other than where `gripper_position` says), or movement is unreliable or causing unwanted slack lines or swinging, get the gantry to where the cameras can see it and run `run_command('HALF_CAL')`, which re-references the lines from the cameras.
-- **If swing cancellation is pumping instead of damping:** turn it off and notify the user.
+- **If swing cancellation is pumping instead of damping:** turn it off and notify the user. With their OK, `run_command('RESTORE_SWING_CANCELLATION')` re-measures the gripper spin, checks damping, and tunes the latency if the check fails. It needs the gripper 0.25 to 2 m above textured floor with room for a 40 cm circle.
 - **`spin-recover` can switch swing cancellation off.** It ends with a damping check, and if that check trips the tension limit it marks swing cancellation unverified. `prefer_swing_cancellation()` then leaves it off for every maneuver. Tell the user; they decide whether to turn it back on with `ob.set_swing_cancellation(True)`.
 - **A "line looks derailed" stop can be a false positive**, for example while the gripper is pressed against something. Stop and ask the user to check the spool before moving again.
 - **If you knock over or dump out a basket or trash can**, you can try picking it back up by the rim with a custom grasp and maneuver, but if you end up making it worse, just notify the user.
@@ -347,7 +406,7 @@ Scripts are good for one-off measurements. For anything you will run more than o
 ## Setup
 
 ```sh
-pip install "nf_robot[host,mcp]"
+pip install "nf_robot[host]"
 stringman-headless --mcp --mcp_allow_code --maneuver_dir ./agent_maneuvers
 claude mcp add --transport http stringman http://127.0.0.1:4250/mcp
 ```

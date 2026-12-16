@@ -1,7 +1,6 @@
 # runs a self test on an assembled arpeggio gripper and prints a report on which systems are working correctly.
 
 import time
-import socket
 import subprocess
 import board
 import busio
@@ -13,6 +12,7 @@ from adafruit_ads1x15 import ADS1015, AnalogIn, ads1x15 # analog2digital convert
 from nf_robot.robot.simple_st3215 import SimpleSTS3215
 from nf_robot.robot.gripper_i2c import VL53L1X_ADDR, ADS1015_ADDR, IMU_ADDRS, find_imu
 from nf_robot.robot.gripper_arp_server import make_imu
+from nf_robot.qa.camera_test import run_camera_test
 from nf_robot.qa.set_hostname import set_component_hostname
 
 FINGER_MOTOR_ID = 1
@@ -24,6 +24,22 @@ GEAR_RATIO = 10/45 # a finger lever makes this many revolutions per revolution o
 FINGER_TRAVEL_DEG = 59 # actually 60 but need small margin of space at wide open. 
 FINGER_TRAVEL_STEPS = FINGER_TRAVEL_DEG / 360 / GEAR_RATIO * STEPS_PER_REV
 WRIST_WIGGLE_STEPS = int(15 / 360 * STEPS_PER_REV)
+
+def wait_for_new_servo(sts, known_ids, maxid):
+    """Block until a servo outside known_ids answers a ping. Returns its ID."""
+    old_timeout = sts.ser.timeout
+    sts.ser.timeout = 0.05
+    try:
+        while True:
+            for servo_id in range(maxid):
+                if servo_id not in known_ids and sts.ping(servo_id):
+                    print(f"Detected servo ID {servo_id}.")
+                    # A servo that was just plugged in can miss packets while it powers up.
+                    time.sleep(0.5)
+                    return servo_id
+            time.sleep(0.2)
+    finally:
+        sts.ser.timeout = old_timeout
 
 def verify_i2c_bus(i2c):
     """Scan the I2C bus and confirm exactly the expected devices are present, plus one
@@ -138,14 +154,16 @@ def main():
                 print(f"Servo is wrist and already set correctly to {WRIST_MOTOR_ID}.")
             else:
                 sts.change_id(current_id, WRIST_MOTOR_ID)
-            input("Plug in the Finger motor and press Enter...")
+            print("Plug in the Finger motor. Waiting to detect it...")
+            wait_for_new_servo(sts, known_ids={WRIST_MOTOR_ID}, maxid=8)
             servos = sts.scan(8)
             assert(len(servos) == 2 and (1 in servos and 2 in servos))
         else:
             # this case is the one I intend to hit on a new setup where both motors have ID 1 and I plug the finger motor to the board, and then next the wrist motor into the back of the finger motor.
             # temporarily change the finger motor's id to 3
             sts.change_id(current_id, 3)
-            input("Plug in the Wrist motor and press Enter...")
+            print("Plug in the Wrist motor. Waiting to detect it...")
+            wait_for_new_servo(sts, known_ids={3}, maxid=8)
             servos = sts.scan(8)
             assert(len(servos) == 2 and (3 in servos))
             # figure out the id of the other one
@@ -231,27 +249,10 @@ def main():
     assert count!=0, "Timed out waiting for change in observed distance from rangefinder. Rangefinger may not be functioning."
     print('Rangefinder readings normal')
 
-    print('All sensors working normally. Starting Camera...')
+    print('All sensors working normally.')
 
-    stream_command = """
-    /usr/bin/rpicam-vid -t 0 -n \
-      --width=1920 --height=1080 \
-      -o tcp://0.0.0.0:8888?listen=1&tcp_nodelay=1 \
-      --codec libav \
-      --libav-format mpegts \
-      --autofocus-mode continuous \
-      --bitrate 2000kbps
-    """.split()
-
-    # get my ip address
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.connect(("8.8.8.8", 80))
-    addr = s.getsockname()[0]
-    s.close()
-    print('Please run the following on your host machine and confirm good video, then close the video window.')
-    print(f'========\n\nffplay -fast -fflags nobuffer -flags low_delay "tcp://{addr}:8888"\n\n========')
-
-    subprocess.run(stream_command)
+    if input("Do you want to run the camera test? y/n").strip().lower() == 'y':
+        run_camera_test()
 
 
 if __name__ == "__main__":

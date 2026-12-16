@@ -1,9 +1,11 @@
 from __future__ import annotations
+print("Loading stringman motion controller")
 
 import signal
 import sys
 import faulthandler
 import threading
+import contextlib
 import time
 import socket
 import asyncio
@@ -15,7 +17,6 @@ from zeroconf.asyncio import (
     AsyncServiceBrowser,
     AsyncServiceInfo,
     AsyncZeroconf,
-    AsyncZeroconfServiceTypes,
     InterfaceChoice,
 )
 from multiprocessing import Pool, Process
@@ -66,11 +67,12 @@ from nf_robot.host.person_locator import PersonLocator
 from nf_robot.host.visual_servo import VisualServo, GRASP_PROFILES, PROFILE_WANDER, SERVO_MODE_GRASP, SERVO_MODE_OBSERVE, SERVO_MODE_CENTER
 from nf_robot.host.arp_anchor_client import ArpeggioAnchorClient
 from nf_robot.host.position_estimator import Positioner2
+from nf_robot.host.zones import Zones, validate_zone
 from nf_robot.host.telemetry_manager import TelemetryManager, LOCAL, normalize_control_plane_host
 from nf_robot.host.webui_server import WebUiServer
 from nf_robot.host.maneuver import (SafetyPolicy, OverTension, RESERVED_KEY_PREFIXES, ItemImage,
                                     DROP_POSITION_NAME, PREDICTED_DROP_NAME, ROUTE_POINT_TAG_NAMES,
-                                    MotionResult, RunningMotion)
+                                    MotionResult, RunningMotion, SwingCalibration)
 from nf_robot.host.maneuvers import BUILTIN_MANEUVERS
 
 logger = logging.getLogger(__name__)
@@ -78,6 +80,8 @@ logger = logging.getLogger(__name__)
 # Define the service names for network discovery
 arp_gripper_service_name = 'cranebot-gripper-arpeggio-service'
 arp_anchor_service_name = 'cranebot-anchor-arpeggio-service'
+# every component advertises under this type (component_server.register_mdns_service)
+component_service_type = '_http._tcp.local.'
 
 N_ANCHORS = 2
 N_LINES = 4
@@ -130,6 +134,37 @@ HEIGHT_HOLD_MIN_RANGE_M = 0.3
 HEIGHT_HOLD_DRIVE_MPS = 0.001
 # (m/s) the correction is only re-sent once it has changed by this much
 HEIGHT_HOLD_RESEND_MPS = 0.002
+# Gantry acceleration limit ('accellimit on|off|M_S2', saved as config.gantry_accel_limit;
+# 'on' and new configs get this value, mirrored in config_loader). The spools' own acceleration limits
+# act per line, so a sharp change in gantry velocity leaves the lines briefly disagreeing
+# about where the gantry is and it jumps in altitude. Ramping the lateral part of the summed
+# velocity in gantry space keeps every line within what its spool can track; the vertical
+# part is left alone. Swing cancellation is exempt: it has to respond within its latency to
+# damp anything.
+GANTRY_ACCEL_LIMIT_MPS2 = 0.9
+# (s) how often the limited velocity is re-sent while it is still catching up to the command
+GANTRY_ACCEL_STEP_S = 0.02
+# (s) the most time one step may ramp over, so a late send can't jump the velocity
+GANTRY_ACCEL_MAX_DT_S = 0.1
+# Input shaping ('inputshaping off|zv|zvd', saved as config.input_shaper and suspended
+# during swing tuning, see suspend_input_shaping). The lateral part of the same summed velocity is
+# replaced by a weighted sum of itself delayed by fractions of the pendulum's period, timed so
+# the swing each delayed copy starts is cancelled by the next. Every change in the command
+# then leaves no swing behind, at the cost of reaching it a half (zv) or whole (zvd) period
+# late. The weights assume no damping, which the gripper on its pole nearly has. zvd's extra
+# impulse makes it tolerate a pendulum length that is somewhat off.
+# {name: [(delay in periods, weight)]}
+INPUT_SHAPERS = {
+    'zv': [(0.0, 0.5), (0.5, 0.5)],
+    'zvd': [(0.0, 0.25), (0.5, 0.5), (1.0, 0.25)],
+}
+# Acceleration sink ('accelsink on|off|GAIN', saved as config.accel_sink_gain; 'on' and new
+# configs get this value, mirrored in config_loader). The gantry rises a little whenever it changes
+# lateral velocity, so this adds a downward velocity of GAIN times the magnitude of the lateral
+# acceleration being commanded (s, so (m/s) per (m/s^2)). The acceleration is that of the
+# shaped, limited velocity, without swing cancellation, averaged over ACCEL_SINK_WINDOW_S.
+ACCEL_SINK_GAIN_S = 0.07
+ACCEL_SINK_WINDOW_S = 0.1
 # The step names set_startup_sequence starts with, which is what an --auto_start robot did
 # before the sequence was configurable.
 DEFAULT_STARTUP_SEQUENCE = ('unpark', 'pick_and_place', 'park')
@@ -146,14 +181,16 @@ BUILTIN_COMMANDS = frozenset({
 })
 BUILTIN_CONTROL_FIELDS = frozenset({
     'command', 'move', 'gantry_goal_pos', 'jog_spool', 'debug', 'set_swing_cancellation',
-    'single_component_action', 'set_point', 'popup_ack', 'add_relay_creds',
+    'single_component_action', 'set_point', 'popup_ack', 'add_relay_creds', 'set_zones',
 })
 BUILTIN_VERBS = frozenset({
     'spincal', 'spin-recover', 'fingercal', 'eyelets', 'gripcards', 'stow', 'upright', 'swinglatency',
     'swinglatencycal', 'polecal', 'reset_wrist', 'spind', 'sync_timezone', 'pull_logs', 'fan',
     'untwist', 'setvar', 'savevar', 'spoollog', 'holdtension', 'tensionreg', 'findorigin', 'centerorigin',
-    'servograsp', 'servowatch', 'servocenter', 'servoloop', 'heighthold', 'grab-profile',
-    'feedback',
+    'servograsp', 'servowatch', 'servocenter', 'servoloop', 'heighthold', 'accellimit', 'inputshaping',
+    'accelsink',
+    'grab-profile',
+    'feedback', 'zones',
 })
 # (seconds) how far a wrist record may be from a frame's capture time and still describe
 # where the wrist was when that frame was taken. Grip sensors arrive with the gripper's
@@ -256,6 +293,12 @@ STABLE_RUN_MIN_POS_LIMIT_M = 0.010
 STABLE_RUN_MAX_ROT_DEV_DEG = 2.0
 # fewer sightings than this cannot show that a tag held still
 STABLE_RUN_MIN_POSES = 6
+
+# Pass 1's room is what the robot first moves in, so a fit whose card sightings miss where it
+# puts the cards by more than this rms is not trusted to move on: the commanded line lengths
+# fight the real geometry and trip the tension limit. A pass 1 fed stale sightings scored 0.42;
+# the same data without them scored 0.02.
+PASS1_MAX_ORIGIN_CONSISTENCY_RMS_M = 0.40
 
 
 def _pose_run_instability(poses, min_poses=STABLE_RUN_MIN_POSES):
@@ -432,6 +475,10 @@ class AsyncObserver:
         self.config_path = config_path
         self.config = load_config(config_path)
         self.apply_pole_geometry()
+        # keep out and keep in zones from the config, enforced in move_direction_speed once
+        # the 'zones on' debug command turns enforcement on
+        self.zones = Zones(self.config)
+        self._last_zone_block_log = 0.0
         self.telemetry_env = telemetry_env
         self.debug = debug
         self.loop_monitor = None  # only created in main() when --debug is passed
@@ -451,6 +498,8 @@ class AsyncObserver:
         self.shape_tracker = None
         # Position Estimator. this used to be a seperate process so it's still somewhat independent.
         self.pe = Positioner2(self.datastore, self)
+        # moves are kept in the work area through the zones, as a keep in zone
+        self.zones.positioner = self.pe
         self.locate_anchor_task = None
         # only one motion task can be active at a time
         self.motion_task = None
@@ -477,9 +526,6 @@ class AsyncObserver:
         # motor torque on/off state, mirrored to the UI via torque_state whenever it
         # changes. Sourced from what the anchors report rather than what was commanded.
         self.torque_enabled = True
-        # set while passive_safety cycles torque to shed an over-tension. That is a safety
-        # action, not an operator one, so it is kept out of the reported torque state.
-        self._torque_reports_suppressed = False
         # set by monitor_gantry_visibility to the phrase describing why it aborted a running
         # calibration, so the calibration's own cancel handler can report the real reason.
         self.gantry_marker_fault = None
@@ -547,6 +593,23 @@ class AsyncObserver:
         # the gantry velocity move_direction_speed last sent apart from the height hold's own
         # correction, after the speed limit and work area: what the gantry is being driven at
         self.drive_velocity = np.zeros(3)
+        # the sum of every velocity source but swing cancellation, as last sent after the
+        # acceleration limit, and when
+        self._accel_limited_vel = np.zeros(3)
+        self._accel_limited_t = time.monotonic()
+        self._accel_caught_up = True
+        # while above zero, input shaping is off whatever the config says. See suspend_input_shaping.
+        self._shaping_suspended = 0
+        # [(monotonic time, lateral velocity)] the shaper's input, each held until the next.
+        # The first entry is always at least one shaper length old.
+        self._shape_history = [(-np.inf, np.zeros(2))]
+        # re-sends the combined velocity while the limiter or shaper is still changing it
+        self._settle_task = None
+        # [(monotonic time, lateral velocity)] as sent, each held until the next; the first
+        # entry is always at least ACCEL_SINK_WINDOW_S old
+        self._sink_history = [(-np.inf, np.zeros(2))]
+        # (m/s) the downward velocity last added, <= 0
+        self._accel_sink_vz = 0.0
         self.local_models = local_models
         # ortho projection state - written by _ortho_worker thread, read by run_perception AI task
         self.ortho_event = threading.Event()
@@ -788,6 +851,7 @@ class AsyncObserver:
                 maneuver.send_setup_telemetry()
             except Exception:
                 logger.exception(f'Maneuver {maneuver.name} failed to send setup telemetry')
+        self.send_ui(zones=telemetry.ZoneList(zones=list(self.config.zones)))
         for name, position in self.config.named_positions.items():
             self.send_ui(named_position=telemetry.NamedObjectPosition(
                 name = name,
@@ -906,12 +970,43 @@ class AsyncObserver:
         elif item.add_relay_creds is not None:
             self._handle_add_relay_creds(item.add_relay_creds)
 
+        elif item.set_zones is not None:
+            self._handle_set_zones(item.set_zones)
+
         else:
             for field, handler in self._maneuver_controls.items():
                 payload = getattr(item, field, None)
                 if payload is not None:
                     r = await self._run_maneuver_handler(handler, False, None, None, payload)
                     break
+
+    def _handle_set_zones(self, item: control.SetZones):
+        """Replace the config's zones with ones edited in the UI. All or nothing: if any is
+        invalid none are taken. Either way the UI is sent the zones in force, so a rejected
+        edit snaps back."""
+        problems = [p for zone in item.zones for p in validate_zone(zone)]
+        if problems:
+            logger.warning(f'Rejected zone edit: {"; ".join(problems)}')
+            self.send_ui(pop_message=telemetry.Popup(message=f'Zone edit not saved: {problems[0]}'))
+        else:
+            # the wire carries 32 bit floats; rounding keeps 0.3 from being saved as 0.30000001
+            for zone in item.zones:
+                for p in zone.polygon:
+                    p.x, p.y = round(p.x, 4), round(p.y, 4)
+                if zone.circle is not None:
+                    zone.circle.radius = round(zone.circle.radius, 4)
+                    if zone.circle.center is not None:
+                        c = zone.circle.center
+                        c.x, c.y = round(c.x, 4), round(c.y, 4)
+                if zone.z_min is not None:
+                    zone.z_min = round(zone.z_min, 4)
+                if zone.z_max is not None:
+                    zone.z_max = round(zone.z_max, 4)
+            self.config.zones = list(item.zones)
+            save_config(self.config, self.config_path)
+            self.zones.reload()
+            logger.info(f'Zones edited in the UI: {[z.name for z in item.zones]}')
+        self.send_ui(zones=telemetry.ZoneList(zones=list(self.config.zones)))
 
     async def _handle_set_point(self, item: control.SetPoint):
         """Set either the route source or destination (the To: and From: fields in the UI)"""
@@ -1075,8 +1170,6 @@ class AsyncObserver:
         # config.swing_latency is the round trip time between an IMU measurement on the
         # gripper and our input moving the spools. Tune it with calibrate_swing_latency
         # (the 'swinglatencycal' debug command). It varies by host machine.
-        # If cancellation seems wonky, the gripper may have a different timezone than the
-        # host; run the sync_timezone debug command to fix.
         try:
             self.send_ui(swing_cancellation_state=telemetry.SwingCancellationState(enabled=True, present='.'))
             r = await self.flush_tele_buffer()
@@ -1105,6 +1198,161 @@ class AsyncObserver:
         elif not enabled and was_running:
             self.height_hold_task.cancel()
         return was_running
+
+    @property
+    def gantry_accel_limit(self):
+        """Lateral gantry acceleration limit in m/s^2 from the config, None when off."""
+        return self.config.gantry_accel_limit or None
+
+    @property
+    def input_shaper(self):
+        """Name of the input shaper in use from INPUT_SHAPERS, None when off or suspended."""
+        name = self.config.input_shaper
+        if self._shaping_suspended or name not in INPUT_SHAPERS:
+            return None
+        return name
+
+    @property
+    def accel_sink_gain(self):
+        """Accel sink gain in seconds from the config, None when off."""
+        return self.config.accel_sink_gain or None
+
+    @contextlib.contextmanager
+    def suspend_input_shaping(self):
+        """Turn input shaping off for the duration. Swing cancellation tuning needs it off:
+        shaping is built to keep the gantry from exciting the swing, which is exactly what
+        inducing a test swing has to do."""
+        self._shaping_suspended += 1
+        self._reset_shaper(self._accel_limited_vel)
+        try:
+            yield
+        finally:
+            self._shaping_suspended -= 1
+            self._reset_shaper(self._accel_limited_vel)
+
+    async def set_gantry_accel_limit(self, limit):
+        """Limit gantry acceleration to limit m/s^2, or stop limiting it if None. Saved."""
+        self.config.gantry_accel_limit = limit or 0.0
+        self.save_config()
+        logger.info(f'Gantry acceleration limit {"off" if limit is None else f"{limit} m/s^2"}')
+        if limit is None:
+            # a ramp cut short would leave the gantry at a partial velocity until the next move
+            await self._send_combined_velocity()
+
+    async def set_input_shaper(self, name):
+        """Shape lateral gantry velocity with the named shaper from INPUT_SHAPERS, or stop if
+        None. Saved."""
+        self.config.input_shaper = name or 'off'
+        self.save_config()
+        if self._shaping_suspended:
+            logger.info('Input shaping is suspended for swing tuning; the new setting applies after')
+        logger.info(f'Input shaping {name or "off"}, period {self.pendulum.period:.3f}s')
+        self._reset_shaper(self._accel_limited_vel)
+        if name is None:
+            # a shaped transition cut short would leave the gantry at a partial velocity
+            await self._send_combined_velocity()
+
+    def _shaper_impulses(self):
+        """[(delay in seconds, weight)] of the current shaper."""
+        return [(d * self.pendulum.period, w) for d, w in INPUT_SHAPERS[self.input_shaper]]
+
+    def _reset_shaper(self, velocity):
+        """Treat velocity as having been the shaper's input forever, so its output is velocity."""
+        self._shape_history = [(-np.inf, np.array(velocity[:2], dtype=float))]
+
+    def _shape_input(self, target):
+        """target with its lateral part input shaped. The vertical part passes through."""
+        now = time.monotonic()
+        lateral = np.array(target[:2], dtype=float)
+        if not np.array_equal(lateral, self._shape_history[-1][1]):
+            self._shape_history.append((now, lateral))
+        impulses = self._shaper_impulses()
+        longest = impulses[-1][0]
+        # drop inputs that no delayed copy can reach any more
+        while len(self._shape_history) > 1 and self._shape_history[1][0] <= now - longest:
+            self._shape_history.pop(0)
+
+        def input_at(t):
+            for ts, v in reversed(self._shape_history):
+                if ts <= t:
+                    return v
+            return self._shape_history[0][1]
+
+        shaped = sum(w * input_at(now - d) for d, w in impulses)
+        if len(self._shape_history) > 1:
+            self._ensure_settle_task()
+        return np.array([shaped[0], shaped[1], target[2]])
+
+    async def set_accel_sink(self, gain):
+        """Sink the gantry by gain seconds times its lateral acceleration, or stop if None. Saved."""
+        self.config.accel_sink_gain = gain or 0.0
+        self.save_config()
+        logger.info(f'Acceleration sink {"off" if gain is None else f"gain {gain} s"}')
+        if gain is None and self._accel_sink_vz != 0.0:
+            await self._send_combined_velocity()
+
+    def _accel_sink(self, lateral):
+        """Downward velocity for sending lateral velocity now, from its acceleration over the
+        last ACCEL_SINK_WINDOW_S. Recorded even when off, so turning it on doesn't see a jump."""
+        now = time.monotonic()
+        lateral = np.array(lateral, dtype=float)
+        if not np.array_equal(lateral, self._sink_history[-1][1]):
+            self._sink_history.append((now, lateral))
+        start = now - ACCEL_SINK_WINDOW_S
+        while len(self._sink_history) > 1 and self._sink_history[1][0] <= start:
+            self._sink_history.pop(0)
+        if self.accel_sink_gain is None:
+            return 0.0
+        # the history holds only the one value from before the window starts
+        accel = (lateral - self._sink_history[0][1]) / ACCEL_SINK_WINDOW_S
+        vz = -self.accel_sink_gain * float(np.linalg.norm(accel))
+        if vz != 0.0:
+            self._ensure_settle_task()
+        return vz
+
+    def _reset_accel_sink(self):
+        self._sink_history = [(-np.inf, np.zeros(2))]
+        self._accel_sink_vz = 0.0
+
+    def _shaper_settled(self):
+        return self.input_shaper is None or len(self._shape_history) <= 1
+
+    def _ensure_settle_task(self):
+        if self._settle_task is None or self._settle_task.done():
+            self._settle_task = asyncio.create_task(self._run_settle())
+
+    def _limit_acceleration(self, target):
+        """target, with as much of the lateral change toward it as the acceleration limit allows
+        since the last send. The vertical component passes through. Starts the settle task when it
+        falls short."""
+        now = time.monotonic()
+        dt = min(now - self._accel_limited_t, GANTRY_ACCEL_MAX_DT_S)
+        self._accel_limited_t = now
+        change = target - self._accel_limited_vel
+        change[2] = 0.0
+        max_change = self.gantry_accel_limit * dt
+        norm = np.linalg.norm(change)
+        self._accel_caught_up = norm <= max_change
+        if self._accel_caught_up:
+            self._accel_limited_vel = np.array(target, dtype=float)
+        else:
+            self._accel_limited_vel = self._accel_limited_vel + change * (max_change / norm)
+            self._accel_limited_vel[2] = target[2]
+            self._ensure_settle_task()
+        return self._accel_limited_vel
+
+    async def _run_settle(self):
+        """Keep re-sending the combined velocity until the limiter and shaper have caught up
+        with the command, since a step command may be sent only once."""
+        try:
+            while ((self.gantry_accel_limit is not None and not self._accel_caught_up)
+                   or not self._shaper_settled() or self._accel_sink_vz != 0.0):
+                await asyncio.sleep(GANTRY_ACCEL_STEP_S)
+                await self._send_combined_velocity()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception('Gantry velocity settling failed')
 
     def _height_hold_paused(self):
         """Whether something other than driving owns the gantry's height right now: a motion
@@ -1171,14 +1419,16 @@ class AsyncObserver:
         the pendulum's resonant frequency.
         """
         direction = np.asarray(direction, dtype=float)
-        try:
-            for _ in range(cycles):
-                await self.move_direction_speed(direction, speed, downward_bias=0)
-                await asyncio.sleep(self.pendulum.half_period)
-                await self.move_direction_speed(-direction, speed, downward_bias=0)
-                await asyncio.sleep(self.pendulum.half_period)
-        finally:
-            self.slow_stop_all_spools()
+        # shaping would cancel the very swing this is pumping up
+        with self.suspend_input_shaping():
+            try:
+                for _ in range(cycles):
+                    await self.move_direction_speed(direction, speed, downward_bias=0)
+                    await asyncio.sleep(self.pendulum.half_period)
+                    await self.move_direction_speed(-direction, speed, downward_bias=0)
+                    await asyncio.sleep(self.pendulum.half_period)
+            finally:
+                self.slow_stop_all_spools()
 
     async def measure_pendulum_length(self, decay_s=None):
         """Measure what the gripper actually swings as, and report it against the config.
@@ -1309,6 +1559,21 @@ class AsyncObserver:
         await self.set_pole_type(pole_type)
         return pole_type
 
+    def swing_calibration(self):
+        """The SwingCalibration in use, to hand to restore_swing_calibration if what
+        replaces it turns out no better."""
+        return SwingCalibration(self.config.gripper.frame_room_spin, self.config.swing_latency,
+                                self.config.gripper.pole_type, self.config.swing_cancellation_verified)
+
+    async def restore_swing_calibration(self, saved):
+        """Go back to a SwingCalibration taken earlier, and save it."""
+        # everything but the pole before the first await, so a cancel cannot split them
+        self.config.gripper.frame_room_spin = saved.frame_room_spin
+        self.config.swing_cancellation_verified = saved.verified
+        self._broadcast_swing_latency(saved.swing_latency)
+        self.save_config()
+        await self.set_pole_type(saved.pole_type)
+
     def _broadcast_swing_latency(self, latency):
         """Set config.swing_latency (in memory) and tell the UI. Does not persist;
         callers save_config only once a value is committed."""
@@ -1335,7 +1600,7 @@ class AsyncObserver:
         logger.info(f'Gantry drifted {drift:.2f} m; recentering')
         await self._recenter_gantry(center_pos)
 
-    async def _verify_swing_cancellation(self, log_context, popup_context):
+    async def verify_swing_cancellation(self, log_context, popup_context=None):
         """Re-test swing cancellation against the geometry as it now stands, record the
         verdict, and switch it on only if it passed. True if it did.
 
@@ -1343,9 +1608,13 @@ class AsyncObserver:
         swing (or the safety cap / no reading if it pumped or drifted). Anything that isn't a
         clearly-damped low residual leaves it OFF. The verdict outlives the process:
         prefer_swing_cancellation reads it to decide whether it may turn cancellation on by
-        itself. log_context and popup_context say what changed, for the log and the popup.
+        itself. log_context and popup_context say what changed, for the log and the popup;
+        without popup_context a failure is only logged.
         """
+        # (s) how long passive_safety holds the torque off after a tension trip, and a little
+        TENSION_BACKOFF_S = 1.5
         center_pos = self.gantry_position()
+        self.tension_over_limit = False  # a stale trip would end the test before it started
         residual, aborted = await self._measure_swing_residual(self.config.swing_latency, center_pos)
         self.config.swing_cancellation_verified = (
             residual is not None and residual < swing.VERIFIED_RESIDUAL_RAD)
@@ -1356,8 +1625,15 @@ class AsyncObserver:
         else:
             detail = aborted or (f'{np.degrees(residual):.1f} deg residual' if residual is not None else 'no reading')
             logger.warning(f'Swing cancellation did not damp {log_context} ({detail}); leaving it OFF.')
-            self.send_ui(pop_message=telemetry.Popup(
-                message=f'Swing cancellation did not damp {popup_context} and was left OFF. Re-check the calibration before running.'))
+            self.set_swing_cancellation(False)
+            if popup_context is not None:
+                self.send_ui(pop_message=telemetry.Popup(
+                    message=f'Swing cancellation did not damp {popup_context} and was left OFF. Re-check the calibration before running.'))
+            if aborted == 'tension':
+                # only reached by a task that outlives a trip, which must not move until the
+                # motors hold again
+                await asyncio.sleep(TENSION_BACKOFF_S)
+                self.tension_over_limit = False
         return self.config.swing_cancellation_verified
 
     async def _measure_swing_residual(self, latency, center_pos):
@@ -1426,6 +1702,11 @@ class AsyncObserver:
         return self.pendulum.trial_residual(ts, amps, aborted), aborted
 
     async def calibrate_swing_latency(self, progress_range=None, progress_name='Calibration'):
+        """Tune config.swing_latency, with input shaping off throughout. See _tune_swing_latency."""
+        with self.suspend_input_shaping():
+            return await self._tune_swing_latency(progress_range, progress_name)
+
+    async def _tune_swing_latency(self, progress_range=None, progress_name='Calibration'):
         """Tune config.swing_latency by finding the value that damps the swing best.
 
         A good latency drives the swing to nothing; a bad one leaves a steady
@@ -1434,13 +1715,13 @@ class AsyncObserver:
         enough to the ideal that it damps (rather than pumps), so nothing gets
         thrown around.
 
-        The coarse pass spreads its candidates wide (0.3, 0, 0.6) rather than sweeping a
-        narrow range: the ideal latency depends on host event-loop contention and can land
-        as high as ~0.6s. A spread this wide means the outer candidates can pump hard
-        rather than damp, but the safety amplitude cap stops those early, and whichever
-        candidate is nearest the ideal still yields a clean, low residual to lock onto.
+        The coarse pass spreads its candidates across the whole range (0.2, 0, 0.4) rather
+        than sweeping a narrow one: the ideal latency depends on host event-loop contention.
+        A spread this wide means the outer candidates can pump rather than damp, but the
+        safety amplitude cap stops those early, and whichever candidate is nearest the ideal
+        still yields a clean, low residual to lock onto.
 
-        0.3 is tried first because it is usually the answer, and a coarse trial under
+        0.2 is tried first because it is the middle of the range, and a coarse trial under
         COARSE_GOOD_ENOUGH_RAD is close enough to refine around directly. Stopping there skips
         the two candidates most likely to pump, and the fine pass that follows supplies the
         trials MIN_TRIALS wants.
@@ -1565,6 +1846,10 @@ class AsyncObserver:
             self.active_set.discard(SWING_VELOCITY_KEY)
             self.slow_stop_all_spools()
             self.send_ui(swing_cancellation_state=telemetry.SwingCancellationState(enabled=False, present='.'))
+            # Each trial puts its latency in the config, and anything may save the config
+            # meanwhile. Only a result chosen below replaces the original.
+            self._broadcast_swing_latency(original_latency)
+            self.save_config()
             await self._recenter_gantry(center_pos)
 
         if excellent is not None:
@@ -1583,7 +1868,6 @@ class AsyncObserver:
             # too little to choose a latency from, and equally too little to say anything
             # about whether cancellation works here, so the stored verdict is left alone
             logger.warning(f'Swing latency calibration got only {len(all_results)} usable trials; keeping existing value')
-            self._broadcast_swing_latency(original_latency)
             finish(f'Only {len(all_results)} usable trials; keeping swing latency {original_latency:.3f}s')
             return None
 
@@ -1724,6 +2008,53 @@ class AsyncObserver:
                 self.set_height_hold(parts[1] == 'on')
             else:
                 logger.warning(f'invalid heighthold command, expected "heighthold on|off": {item.action}')
+        if words and words[0] == 'accellimit':
+            # 'accellimit on|off|M_S2' limits gantry acceleration, at the default or given rate
+            arg = words[1] if len(words) == 2 else None
+            try:
+                limit = {'on': GANTRY_ACCEL_LIMIT_MPS2, 'off': None}[arg] if arg in ('on', 'off') else float(arg)
+            except (TypeError, ValueError):
+                logger.warning(f'invalid accellimit command, expected "accellimit on|off|M_S2": {item.action}')
+            else:
+                if limit is not None and limit <= 0:
+                    logger.warning(f'accellimit must be positive: {item.action}')
+                else:
+                    await self.set_gantry_accel_limit(limit)
+        if words and words[0] == 'inputshaping':
+            # 'inputshaping off|zv|zvd' shapes lateral gantry velocity to the pendulum's period
+            if len(words) == 2 and (words[1] == 'off' or words[1] in INPUT_SHAPERS):
+                await self.set_input_shaper(None if words[1] == 'off' else words[1])
+            else:
+                logger.warning(f'invalid inputshaping command, expected "inputshaping off|'
+                               f'{"|".join(INPUT_SHAPERS)}": {item.action}')
+        if words and words[0] == 'accelsink':
+            # 'accelsink on|off|GAIN' sinks the gantry in proportion to its lateral acceleration
+            arg = words[1] if len(words) == 2 else None
+            try:
+                gain = {'on': ACCEL_SINK_GAIN_S, 'off': None}[arg] if arg in ('on', 'off') else float(arg)
+            except (TypeError, ValueError):
+                logger.warning(f'invalid accelsink command, expected "accelsink on|off|GAIN": {item.action}')
+            else:
+                if gain is not None and gain < 0:
+                    logger.warning(f'accelsink gain must not be negative: {item.action}')
+                else:
+                    await self.set_accel_sink(gain)
+        if words and words[0] == 'persondetector':
+            # 'persondetector rfdetr|people' picks what the person locator runs until restart
+            if len(words) == 2 and words[1] in ('rfdetr', 'people'):
+                await self.person_locator.set_detector(words[1])
+            else:
+                logger.warning(f'invalid persondetector command, expected "persondetector '
+                               f'rfdetr|people": {item.action}. It is '
+                               f'{self.person_locator.detector}')
+        if words and words[0] == 'zones':
+            # 'zones on|off' turns keep out and keep in zone enforcement on or off until restart
+            if len(words) == 2 and words[1] in ('on', 'off'):
+                self.zones.enforced = words[1] == 'on'
+                logger.info(f'Zone enforcement {words[1]}')
+            else:
+                logger.warning(f'invalid zones command, expected "zones on|off": {item.action}. '
+                               f'Enforcement is {"on" if self.zones.enforced else "off"}')
         if item.action.startswith('tensionreg'):
             parts = item.action.split()
             if len(parts) == 2:
@@ -1847,7 +2178,7 @@ class AsyncObserver:
             self.send_ui(pop_message=telemetry.Popup(message='No components are connected.'))
             return
         # nothing should be commanding motion into a component that is about to halt.
-        await self.stop_all()
+        await self.stop_all(detail='a request to power off every component')
         logger.info(f'requesting poweroff of {len(clients)} components: '
                     f'{", ".join(name for name, _ in clients)}')
         results = await asyncio.gather(*[
@@ -1870,7 +2201,7 @@ class AsyncObserver:
         The component latches its own poweroff, so asking twice is harmless.
         """
         # nothing should be commanding motion into a component that is about to halt.
-        await self.stop_all()
+        await self.stop_all(detail=f'a request to power off {name}')
         logger.info(f'requesting poweroff of {name}')
         try:
             # ten seconds to ensure green led is off. user cant see them.
@@ -1936,7 +2267,7 @@ class AsyncObserver:
         # betterproto Enums are IntEnums, comparable directly
         match cmd:
             case control.Command.STOP_ALL:
-                r = await self.stop_all()
+                r = await self.stop_all(detail='the stop button in the UI')
             case control.Command.TIGHTEN_LINES:
                 r = await self.tension_lines()
             case control.Command.HALF_CAL:
@@ -1967,9 +2298,10 @@ class AsyncObserver:
             case control.Command.SAFE_COMPONENT_SHUTDOWN:
                 r = await self.shutdown_all_bots()
             case control.Command.ENABLE_PERSON_LOCATOR:
-                self.person_locator.start()
+                # the UI orbiting its controls around the person
+                await self.person_locator.want('orbit', True)
             case control.Command.DISABLE_PERSON_LOCATOR:
-                await self.person_locator.stop()
+                await self.person_locator.want('orbit', False)
             case _:
                 entry = self._maneuver_commands.get(cmd)
                 if entry is None:
@@ -1989,7 +2321,7 @@ class AsyncObserver:
         logger.info('Debug logging over telemetry enabled')
 
     async def _handle_update_firmware(self):
-        r = await self.stop_all()
+        r = await self.stop_all(detail='a component firmware update')
         async def update_bar_task():
             for i in range(100):
                 self.send_ui(operation_progress=telemetry.OperationProgress(
@@ -2053,11 +2385,8 @@ class AsyncObserver:
         """Push the anchors' aggregate torque state to the UI when it changes.
 
         Called by every anchor client that reports a torque state. Torque counts as on
-        only when every connected anchor says it is on. Automatic torque cycling done
-        for safety is suppressed, so the UI only ever shows operator-driven state.
+        only when every connected anchor says it is on.
         """
-        if self._torque_reports_suppressed:
-            return
         states = [client.conn_status.motor_enabled for client in self.anchors.values()]
         enabled = bool(states) and all(s == telemetry.MotorTorque.ENABLED for s in states)
         if enabled != self.torque_enabled:
@@ -2204,16 +2533,10 @@ class AsyncObserver:
                 logger.warning(f'Tension limit reached! backing off. limit={max_safe_tension} actual={ema}')
                 self.zero_input_velocities()
                 self._respond_to_over_tension(ema.copy())
-                # Shedding tension by cycling torque is a safety action, not an
-                # operator one, so it must not move the UI's torque toggle.
-                self._torque_reports_suppressed = True
-                try:
-                    await self.set_torque(False)
-                    await asyncio.sleep(1)
-                    await self.set_torque(True)
-                    await asyncio.sleep(1)
-                finally:
-                    self._torque_reports_suppressed = False
+                await self.set_torque(False)
+                await asyncio.sleep(1)
+                await self.set_torque(True)
+                await asyncio.sleep(1)
             await asyncio.sleep(0.2)
 
     def _report_gantry_marker_fault(self, key, phrase, message, detail, once_per_session=False):
@@ -2392,7 +2715,8 @@ class AsyncObserver:
             name=key,
         ))
 
-    async def invoke_motion_task(self, coro, owner=None, safety=None):
+    async def invoke_motion_task(self, coro, owner=None, safety=None, cancel_reason='replaced',
+                                 cancel_detail=None):
         """
         Cancel whatever else is happening and start a new long running motion task
         Any task that can be called this way is known in this file as a "motion task"
@@ -2411,7 +2735,9 @@ class AsyncObserver:
         Do not call stop_all from within a motion task. use slow_stop_all_spools instead
 
         owner is the maneuver the task belongs to, if any, and safety the SafetyPolicy the
-        safety monitors hold it to (the default one if not given).
+        safety monitors hold it to (the default one if not given). cancel_reason and
+        cancel_detail are what the MotionResult of a task this cancels says about why;
+        a detail for any reason but 'replaced' should read as a sentence after "because".
 
         While parked, only the motion tasks in PARKED_ALLOWED_MOTION_TASKS run; anything else
         could drag the lines across the hook, so it is dropped, and whatever is running is
@@ -2431,7 +2757,9 @@ class AsyncObserver:
         if self.motion_task is not None and not self.motion_task.done():
             logger.debug(f'current motion task {self.motion_task} done={self.motion_task.done()}')
             logger.info(f"Cancelling previous motion task: {self.motion_task.get_name()}")
-            self._cancel_motion_task(self.motion_task, 'replaced', self._title(coro.__name__))
+            if cancel_reason == 'replaced':
+                cancel_detail = self._title(coro.__name__)
+            self._cancel_motion_task(self.motion_task, cancel_reason, cancel_detail)
             try:
                 # Wait briefly for the old task's cleanup to complete.
                 result = await self.motion_task
@@ -2491,7 +2819,7 @@ class AsyncObserver:
             outcome = 'cancelled'
             reason, detail = run.cancel_reason, run.cancel_detail
             if reason == 'stopped':
-                message = f'{title} was stopped{took} by a stop command.'
+                message = f'{title} was stopped{took} by {detail or "a stop command"}.'
             elif reason == 'replaced':
                 message = f'{title} was cancelled{took} because {detail} started in its place.'
             elif reason == 'tension':
@@ -2501,6 +2829,8 @@ class AsyncObserver:
                 message = f'{title} was aborted{took} by the gantry marker monitor: {detail}.'
             elif reason == 'removed':
                 message = f'{title} was cancelled{took} because its maneuver was removed.'
+            elif detail:
+                message = f'{title} was cancelled{took} because {detail}.'
             else:
                 message = f'{title} was cancelled{took}.'
         elif task.exception() is not None:
@@ -2627,7 +2957,10 @@ class AsyncObserver:
             self.pe.recorder.log('r', position.tolist())
         self.pe.kf.reset_biases(position)
 
-    async def stop_all(self):
+    async def stop_all(self, reason='stopped', detail=None):
+        """Stop everything. reason and detail are what the MotionResult of a cancelled
+        motion task says about why; detail completes "was stopped by ..." for 'stopped', and
+        "because ..." for any other reason."""
         # stop swing cancellation so it does not keep commanding moves
         self.set_swing_cancellation(False)
 
@@ -2650,7 +2983,7 @@ class AsyncObserver:
             # Only cancel the task if it's actually still running.
             if not task_to_stop.done():
                 logger.info(f"Cancelling motion task: {task_to_stop.get_name()}")
-                self._cancel_motion_task(task_to_stop, 'stopped')
+                self._cancel_motion_task(task_to_stop, reason, detail)
 
             # await the task's completion.
             try:
@@ -2674,6 +3007,13 @@ class AsyncObserver:
             asyncio.create_task(client.slow_stop_spool())
         self.pe.record_commanded_vel(np.zeros(3))
         self.drive_velocity = np.zeros(3)
+        # a ramp still running would start the spools again
+        if self._settle_task is not None and not self._settle_task.done():
+            self._settle_task.cancel()
+        self._accel_limited_vel = np.zeros(3)
+        self._reset_shaper(np.zeros(3))
+        self._reset_accel_sink()
+        self._accel_caught_up = True
         # this stops the spools directly, bypassing move_direction_speed, so the stale
         # 'default' velocity must be cleared here too or it'll get summed back in the
         # next time anything (e.g. swing cancellation) triggers a combined move.
@@ -3641,7 +3981,8 @@ class AsyncObserver:
         logger.warning(f'Line {line_no} looks derailed: paid out {moved:.0%} of what it was told '
                        f'to, {resisted:.0%} of its payout records resisted. Stopping.')
         # not awaited, so the monitor keeps recording while the motion task winds down
-        asyncio.create_task(self.stop_all())
+        asyncio.create_task(self.stop_all(
+            'derail', f'the {spool} spool on anchor {line_no // 2} appears to have lost its line'))
         self.send_ui(pop_message=telemetry.Popup(message=(
             f'The {spool} spool on anchor {line_no // 2} appears to have lost its line: it cannot '
             f'pay out. All motion has been stopped. Check that the line is seated on the spool.')))
@@ -3755,6 +4096,16 @@ class AsyncObserver:
     def gripper_position(self):
         """Where the position estimate puts the gripper, as a room-frame (3,) array."""
         return np.array(self.pe.grip_pose[1], dtype=float)
+
+    def gantry_parked(self):
+        """Whether the gantry is on the parking hook, as far as the saved park data knows."""
+        return self._gantry_parked()
+
+    def people_seen(self, max_age=2.0):
+        """Everyone the person locator saw on its last pass, as (pass time, (n, 3) floor
+        positions under their feet), or (None, empty) while it is off or stale. A person seen
+        by several anchor cameras appears once per camera."""
+        return self.person_locator.people(max_age)
 
     def is_holding(self):
         """Whether the fingers are closed on something, as the estimator judges it."""
@@ -4185,7 +4536,8 @@ class AsyncObserver:
                 # safety trip turned it off on purpose, so those are left alone.
                 run = self._motion_runs.get(asyncio.current_task())
                 reason = run.cancel_reason if run is not None else None
-                if need_sc_restart and reason not in ('stopped', 'tension', 'marker'):
+                if need_sc_restart and reason not in ('stopped', 'tension', 'marker', 'derail',
+                                                      'disconnected', 'shutdown'):
                     self.set_swing_cancellation(True)
 
         except asyncio.CancelledError:
@@ -4471,6 +4823,19 @@ class AsyncObserver:
                 self._record_calibration_fitness('anchors_pass1', fit_info)
             logger.info(f'Obtained result from optimize_arp_anchors anchor_poses=\n{anchor_poses}\neyelet_positions=\n{eyelet_positions}')
 
+            # before save_poses_arp, so a rejected fit never replaces the poses on disk
+            rms = fit_info['origin_consistency_rms_m']
+            if rms > PASS1_MAX_ORIGIN_CONSISTENCY_RMS_M:
+                self.slow_stop_all_spools()
+                self.send_ui(pop_message=telemetry.Popup(
+                    message="Calibration stopped: the two anchor cameras disagree about where the "
+                            f"calibration cards are (by {rms * 100:.0f} cm on average). Make sure "
+                            "every card lies flat, nothing moves or covers them while the cameras "
+                            "watch, and try again."))
+                raise RuntimeError(
+                    f'Pass 1 origin consistency rms {rms:.3f} m exceeds '
+                    f'{PASS1_MAX_ORIGIN_CONSISTENCY_RMS_M} m')
+
             # The room's yaw is a gauge freedom of the residuals, so later passes are free to
             # spin the whole solution about z and silently invalidate the room-spin constant and
             # swing cancellation. Hold every later pass at the orientation pass 1 landed on.
@@ -4700,8 +5065,8 @@ class AsyncObserver:
                     # This is the last word on the verdict, taken against the refined geometry,
                     # so it overwrites what the latency sweep earlier in this run concluded
                     # against the old one.
-                    await self._verify_swing_cancellation('with refined geometry',
-                                                          'after calibration refinement')
+                    await self.verify_swing_cancellation('with refined geometry',
+                                                         'after calibration refinement')
                 else:
                     logger.warning(f'Only {len(gripper_obs)} of {REQUIRED_GRIPPER_CARDS} gripper card observations; need at least four to refine. Skipping 3rd pass.')
                     # geometry is unchanged, so no damping re-test is needed to restore it, and
@@ -4833,7 +5198,7 @@ class AsyncObserver:
             # left set, the client would go on leaving the room spin out of every heading
             client.calibrating_room_spin = False
 
-    async def recover_spin(self):
+    async def recover_spin(self, check_swing_cancellation=True):
         """Re-measure frame_room_spin without the origin card. This is a motion task.
 
         get_spin is the wrist angle plus frame_room_spin, so a wrong frame_room_spin turns
@@ -4852,7 +5217,10 @@ class AsyncObserver:
         40cm circle beside the gantry, on the side towards the middle of the room. Swing
         cancellation is switched off first, since with the spin wrong it pumps swing rather
         than damping it. Once the spin is corrected it is re-tested as full calibration does,
-        which records swing_cancellation_verified and turns it on only if it damps.
+        which records swing_cancellation_verified and turns it on only if it damps. With
+        check_swing_cancellation False that test and the closing popup are left to the caller.
+
+        Returns the correction in radians, or None if it could not be measured.
         """
         RADIUS_M = 0.20
         SPEED_MPS = 0.03
@@ -4867,7 +5235,9 @@ class AsyncObserver:
 
         client = self.gripper_client
         if client is None or client.last_output_frame is None:
-            logger.warning('Spin recovery needs a connected gripper with its camera running')
+            message = 'Spin recovery needs a connected gripper with its camera running.'
+            logger.warning(message)
+            self.send_ui(pop_message=telemetry.Popup(message=message))
             return None
         laser = self.laser_range()
         if laser is None or not RANGE_M[0] <= laser <= RANGE_M[1]:
@@ -4933,10 +5303,13 @@ class AsyncObserver:
         logger.info(f'Spin recovered: frame_room_spin {np.degrees(before):.1f} -> '
                     f'{np.degrees(self.config.gripper.frame_room_spin):.1f} deg')
 
+        if not check_swing_cancellation:
+            return correction
+
         # the same test full calibration ends with, since the spin is what swing
         # cancellation steers by
-        verified = await self._verify_swing_cancellation('with the recovered spin',
-                                                         'after spin recovery')
+        verified = await self.verify_swing_cancellation('with the recovered spin',
+                                                        'after spin recovery')
         self.send_ui(pop_message=telemetry.Popup(
             message=f'Spin corrected by {np.degrees(correction):+.1f} degrees. '
                     + ('Swing cancellation damps with it and has been turned on. ' if verified else '')
@@ -5417,7 +5790,7 @@ class AsyncObserver:
         self.send_ui(pop_message=telemetry.Popup(
             message=f'Lost connection to {display_name} at {address}'
         ))
-        await self.stop_all()
+        await self.stop_all('disconnected', f'the connection to {display_name} was lost')
 
     def speed_limit(self):
         """Fastest total gantry velocity this robot will accept, in m/s.
@@ -5568,19 +5941,15 @@ class AsyncObserver:
             if self.aiozc is None:
                 self.aiozc = AsyncZeroconf(ip_version=IPVersion.V4Only, interfaces=InterfaceChoice.All)
 
-            try:
-                services = list(
-                    await AsyncZeroconfServiceTypes.async_find(aiozc=self.aiozc, ip_version=IPVersion.V4Only)
-                )
-                self.aiobrowser = AsyncServiceBrowser(
-                    self.aiozc.zeroconf, services, handlers=[self.on_service_state_change]
-                )
-            except asyncio.exceptions.CancelledError:
-                await self.aiozc.async_close()
-                return
+            # returns at once; components arrive through on_service_state_change as they answer
+            self.aiobrowser = AsyncServiceBrowser(
+                self.aiozc.zeroconf, [component_service_type], handlers=[self.on_service_state_change]
+            )
 
             # perception model — always started; target inference activates via SetTargetModel at runtime
             self.perception_task = asyncio.create_task(self.run_perception())
+            # the person locator is not started here: it loads its detector only when the UI
+            # orbits around the person or 'autododge on' asks for it
 
             # optionally self-host the playroom-ui frontend, so a browser elsewhere on the LAN
             # can load the full cockpit UI from this machine with no dependency on
@@ -5666,7 +6035,7 @@ class AsyncObserver:
         # Stop the loop monitor (also restores the patched Handle._run).
         if self.loop_monitor is not None:
             await self.loop_monitor.stop()
-        result = await self.stop_all()
+        result = await self.stop_all('shutdown', 'the observer is shutting down')
         await self._stop_maneuvers()
         if self.webui_server is not None:
             self.webui_server.stop()
@@ -6015,11 +6384,6 @@ class AsyncObserver:
         If key is supplied, the resulting vector overwrites the last one with the same key
         Whenever one of the keys from the set that is being combined changes, all keys in the active set are summed and sent to the anchors.
         """
-        KINEMATICS_STEP_SCALE = 10.0 # Determines the size of the virtual step to calculate line speed derivatives
-
-        if starting_pos is None:
-            starting_pos = self.pe.gant_pos
-
         # when speed is not provided, use uvec as a velocity vector in m/s (mode used with lerobot)
         if speed is None:
             speed = np.linalg.norm(uvec)
@@ -6045,12 +6409,35 @@ class AsyncObserver:
         self.input_velocities[key] = (velocity, time.monotonic())
         # ensure this source contributes to the sum; stale sources expire lazily via TTL pruning.
         self.active_set.add(key)
+        return await self._send_combined_velocity(starting_pos)
+
+    async def _send_combined_velocity(self, starting_pos=None):
+        """Sum every active velocity source, apply the limits, and send the result to the lines."""
+        KINEMATICS_STEP_SCALE = 10.0 # Determines the size of the virtual step to calculate line speed derivatives
+
+        if starting_pos is None:
+            starting_pos = self.pe.gant_pos
+
         self._prune_input_velocities() # drop any source keys that have gone stale
-        # the key we just set is always fresh and in the active set, so the sum is guaranteed a 3-vector
-        total_velocity = np.sum([self.input_velocities[k][0] for k in self.active_set if k in self.input_velocities], axis=0)
-        # the same without the height hold's correction, which the hold integrates its target from
-        drive_velocity = sum((self.input_velocities[k][0] for k in self.active_set
-                              if k in self.input_velocities and k != HEIGHT_HOLD_VELOCITY_KEY), np.zeros(3))
+        def source_sum(keys):
+            return sum((self.input_velocities[k][0] for k in keys if k in self.input_velocities), np.zeros(3))
+        swing_velocity = source_sum([SWING_VELOCITY_KEY] if SWING_VELOCITY_KEY in self.active_set else [])
+        hold_velocity = source_sum([HEIGHT_HOLD_VELOCITY_KEY] if HEIGHT_HOLD_VELOCITY_KEY in self.active_set else [])
+        other_velocity = source_sum(self.active_set - {SWING_VELOCITY_KEY})
+        if self.gantry_accel_limit is not None:
+            other_velocity = self._limit_acceleration(other_velocity)
+        else:
+            # tracked while off too, so turning the limit on ramps from what is being sent
+            self._accel_limited_vel = other_velocity
+            self._accel_limited_t = time.monotonic()
+        if self.input_shaper is not None:
+            other_velocity = self._shape_input(other_velocity)
+        self._accel_sink_vz = self._accel_sink(other_velocity[:2])
+        sink_velocity = np.array([0.0, 0.0, self._accel_sink_vz])
+        total_velocity = other_velocity + swing_velocity + sink_velocity
+        # the same without the height hold's correction, which the hold integrates its target
+        # from, or the sink, which cancels drift rather than moving the target
+        drive_velocity = total_velocity - hold_velocity - sink_velocity
 
         # Determine the total requested speed before limits
         speed = np.linalg.norm(total_velocity)
@@ -6068,11 +6455,38 @@ class AsyncObserver:
         # line lengths at new pos
         new_pos = starting_pos + (total_velocity / KINEMATICS_STEP_SCALE)
         
-        # zero the speed if this would move the gantry out of the work area
-        if not self.pe.point_inside_work_area(new_pos):
-            speed = 0
-            total_velocity = np.zeros(3)
-            
+        # the share of the drive sources' velocity that survives the limits below
+        drive_scale = min(1.0, speed_limit / requested_speed) if requested_speed > 0 else 0.0
+
+        # a move out of the work area, into a keep out zone, or out of a keep in zone, slides
+        # along the edge, or stops if no part of it is allowed
+        zone_correction = np.zeros(3)
+        if not self.zones.allows_move(starting_pos, new_pos):
+            slid = self.zones.slide(starting_pos, new_pos)
+            now = time.monotonic()
+            if now - self._last_zone_block_log > 5:
+                self._last_zone_block_log = now
+                if slid is None:
+                    logger.warning(f'Move blocked by zones {self.zones.violated_by(new_pos)}')
+                else:
+                    logger.info(f'Move slid along zones {self.zones.violated_by(new_pos)}')
+            if slid is None:
+                speed = 0
+                total_velocity = np.zeros(3)
+                drive_scale = 0.0
+                # line speeds come from new_pos, so it has to stop too
+                new_pos = starting_pos
+                # the gantry stopped, so leaving the block ramps up from rest
+                self._accel_limited_vel = np.zeros(3)
+                self._reset_shaper(np.zeros(3))
+                self._reset_accel_sink()
+            else:
+                # what the zones took off, so height hold doesn't integrate motion that never happens
+                zone_correction = (new_pos - slid) * KINEMATICS_STEP_SCALE
+                total_velocity = (slid - starting_pos) * KINEMATICS_STEP_SCALE
+                speed = np.linalg.norm(total_velocity)
+                new_pos = slid
+
         lengths_b = np.linalg.norm(new_pos - self.pe.anchor_points, axis=1)
         deltas = lengths_b - lengths_a
         line_speeds = deltas * KINEMATICS_STEP_SCALE
@@ -6084,8 +6498,8 @@ class AsyncObserver:
         ])
             
         self.pe.record_commanded_vel(total_velocity)
-        # scaled down, or zeroed, by the same limits as the total
-        self.drive_velocity = drive_velocity * (np.linalg.norm(total_velocity) / requested_speed if requested_speed > 0 else 0.0)
+        # scaled down, zeroed or slid by the same limits as the total
+        self.drive_velocity = drive_velocity * drive_scale - zone_correction
         return total_velocity
 
     def get_last_frame(self, camera_key):
@@ -6221,7 +6635,9 @@ class AsyncObserver:
 
         max_wander_m keeps the visual servo within that horizontal distance of where the
         gantry started, so it cannot chase something further off (None for no limit, and by
-        default the limit of the current grasp profile); a lerobot grasp ignores it."""
+        default the limit of the current grasp profile); a lerobot grasp ignores it.
+        last_grasp() says how it ended."""
+        self.servo.last_grasp = None
         lerobot = self.maneuvers.get('lerobot')
         if lerobot is not None and lerobot.use_for_grasp:
             # A lerobot session may be driving from our own subprocess or connected
@@ -6234,11 +6650,30 @@ class AsyncObserver:
             logger.warning('--lerobot_grasp is set but no session answered; servoing instead')
         if not await self.servo.ensure_model():
             logger.warning('No visual servoing model loaded; cannot grasp')
+            self.servo.last_grasp = dict(held=False, reason='no visual servoing model',
+                                         evidence='', attempts=0)
             return False
         # the model steers from the palm camera, so a swinging gripper moves the target under
         # it between the frame it decided on and the descent it decided to make
         async with self.prefer_swing_cancellation():
             return await self.servo.run(mode=SERVO_MODE_GRASP, max_wander_m=max_wander_m)
+
+    def last_grasp(self):
+        """How the last grasp() ended: dict(held, reason, evidence, attempts), where reason is
+        why the final approach ended and evidence what the grip tests found. None if that
+        grasp was a lerobot one, or none has run."""
+        return self.servo.last_grasp
+
+    def report_to_agent(self, source, kind, image=None, **fields):
+        """Hand an agent watching the robot (the MCP bridge) a report: `kind` names it,
+        fields are JSON-able values, image an optional RGB frame to show with it. Does
+        nothing if no maneuver listens."""
+        for maneuver in list(self.maneuvers.values()):
+            try:
+                maneuver.on_agent_report(source, kind, image, fields)
+            except Exception:
+                logger.exception(f'{maneuver.name}.on_agent_report failed')
+
 
 def _dump_pending_tasks(loop) -> None:
     # Suspended coroutines aren't on any thread's stack, so list the pending
@@ -6307,7 +6742,7 @@ def main():
         default=None,
         metavar="PORT",
         help="Serve an MCP server for AI agents at http://127.0.0.1:PORT/mcp (4250 if no port "
-             "is given). Needs the mcp extra. See host/mcp_bridge/GUIDE.md."
+             "is given). See host/mcp_bridge/GUIDE.md."
     )
     parser.add_argument(
         "--mcp_allow_code",

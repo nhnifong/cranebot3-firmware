@@ -135,16 +135,16 @@ def integrate_centering(raw_vel, offset, dt):
 
 # ===== latency calibration =====
 
-# seconds; spread wide enough to bracket the ideal even under heavy loop contention
-COARSE_CANDS = (0.3, 0.0, 0.6)
+# seconds; spread across the whole searched range, 0 to 0.4s, middle first
+COARSE_CANDS = (0.2, 0.0, 0.4)
 # a coarse trial damped this well is near enough the ideal to refine around immediately. Well
 # above VERIFIED_RESIDUAL_RAD: this only says the neighborhood is right, and the fine pass is
 # what finds the latency that actually damps.
 COARSE_GOOD_ENOUGH_RAD = 0.10
 # fine pass spans +/- this around the coarse best (covers the gap between coarse samples)
-FINE_HALF_WIDTH = 0.15
+FINE_HALF_WIDTH = 0.1
 FINE_COUNT = 7
-FINE_CLIP = (0.0, 0.75)      # keep refined candidates within a sane latency range
+FINE_CLIP = (0.0, 0.4)       # keep refined candidates within the searched range
 
 # "as good as the best" = within this (or 50%) of the smallest residual
 FLOOR_MARGIN = 0.010

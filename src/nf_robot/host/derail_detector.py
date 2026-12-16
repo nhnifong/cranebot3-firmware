@@ -32,6 +32,11 @@ MIN_RESISTED_FRACTION = 0.10
 MIN_PAYOUT_CMD_MPS = 0.02
 # (s) gap between records beyond which the time between them is not integrated
 MAX_RECORD_GAP_S = 0.1
+# (s) a burst of payout command shorter than this is not judged at all. The anchors ramp
+# at the accel limit after a short delay, so a healthy spool given brief stop-start
+# commands, such as a move repeatedly stopped at a zone boundary, delivers only a small
+# fraction of each burst and reads like a derailed one.
+MIN_BURST_S = 0.8
 
 
 class DerailDetector:
@@ -45,6 +50,10 @@ class DerailDetector:
         self.moved_total = [0.0] * n_lines
         self.payout_s = [0.0] * n_lines
         self.last_t = [None] * n_lines
+        # per line, when the current unbroken payout command began, and its entries held
+        # back until it has lasted MIN_BURST_S
+        self.burst_start = [None] * n_lines
+        self.pending = [[] for _ in range(n_lines)]
 
     def reset(self, line_no=None):
         lines = range(len(self.windows)) if line_no is None else [line_no]
@@ -54,6 +63,14 @@ class DerailDetector:
             self.moved_total[i] = 0.0
             self.payout_s[i] = 0.0
             self.last_t[i] = None
+            self.burst_start[i] = None
+            self.pending[i].clear()
+
+    def _commit(self, line_no, entry):
+        self.windows[line_no].append(entry)
+        self.cmd_total[line_no] += entry[1]
+        self.moved_total[line_no] += entry[2]
+        self.payout_s[line_no] += entry[4]
 
     def add(self, line_no, records, cmd_speed):
         """records: [(time, length, speed, tension), ...] oldest first. cmd_speed: the aim
@@ -67,12 +84,21 @@ class DerailDetector:
             if not 0 < dt <= MAX_RECORD_GAP_S:
                 continue
             if cmd_speed is None or cmd_speed < MIN_PAYOUT_CMD_MPS:
+                # the burst ended; if it was short, what it held is never judged
+                self.burst_start[line_no] = None
+                self.pending[line_no].clear()
                 continue
+            if self.burst_start[line_no] is None:
+                self.burst_start[line_no] = prev
             entry = (t, cmd_speed * dt, speed * dt, tension, dt)
-            self.windows[line_no].append(entry)
-            self.cmd_total[line_no] += entry[1]
-            self.moved_total[line_no] += entry[2]
-            self.payout_s[line_no] += dt
+            pending = self.pending[line_no]
+            if t - self.burst_start[line_no] < MIN_BURST_S:
+                pending.append(entry)
+                continue
+            for held in pending:
+                self._commit(line_no, held)
+            pending.clear()
+            self._commit(line_no, entry)
         # expire by the newest record seen, so time spent not paying out ages the window too
         window = self.windows[line_no]
         now = self.last_t[line_no]

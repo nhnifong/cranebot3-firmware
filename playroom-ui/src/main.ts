@@ -9,6 +9,9 @@ import { Gantry } from './objects/gantry.ts';
 import { Cable } from './objects/cable.ts';
 import { FloorProjection } from './objects/floor_projection.ts';
 import { DynamicRoom } from './objects/dynamic_room.ts'
+import { ZoneOverlay } from './objects/zones.ts';
+import { ZoneEditor } from './objects/zone_editor.ts';
+import { ZoneList } from './ui/zone_list.ts';
 import { SightingsManager } from './objects/sightings_manager.ts'
 import { VideoFeed } from './ui/video_feed.ts'
 import { GamepadController } from './ui/gamepad.ts'
@@ -60,6 +63,10 @@ let lastCalibratedStatus: nf.common.CalibratedStatus = nf.common.CalibratedStatu
 // Gripper Sensor State
 let currentGripperPressure = 0;
 let currentGripperTargetForce: number | null = null;
+// Declared up here because the render loop, started at module load, reads them.
+let expandedFeedId: string | null = null;
+// Height left free under the expanded gripper feed for the docked grip gauge.
+const GRIP_GAUGE_STRIP_PX = 28;
 
 // LeRobot Session State
 let isLeRobotSessionActive = false;
@@ -147,6 +154,20 @@ scene.add(dirLight);
 
 // Geometry
 const room = new DynamicRoom(scene);
+// keep out and keep in zones from the robot's config
+const zoneOverlay = new ZoneOverlay(scene);
+// dragging zone faces in the 3D view, while turned on from the menu
+const zoneEditor = new ZoneEditor({
+  scene, camera, dom: renderer.domElement, controls, overlay: zoneOverlay,
+  onCommit: (zones) => sendControl([nf.control.ControlItem.create({ setZones: { zones } })]),
+  onActiveChange: (active) => {
+    document.getElementById('toggle-edit-zones-indicator')?.classList.toggle('status-offline', !active);
+    zoneList.setVisible(active);
+    if (active) clearHover();
+  },
+  onZonesChange: (zones) => zoneList.update(zones),
+});
+const zoneList = new ZoneList(zoneEditor);
 
 // Input handler
 const gamepad = new GamepadController();
@@ -185,6 +206,15 @@ const cables: Cable[] = [0, 1, 2, 3].map((i) => {
 
 // Wall-Routing Cables for Arpeggio
 const wallCables: Cable[] = [];
+
+// Lines are drawn in this color while the anchors have torque off.
+const TORQUE_OFF_CABLE_COLOR = 0xc93a52;
+let torqueEnabled = true;
+
+function applyCableColors() {
+  const color = torqueEnabled ? Cable.DEFAULT_COLOR : TORQUE_OFF_CABLE_COLOR;
+  for (const cable of [...cables, ...wallCables]) cable.setColor(color);
+}
 
 // Visual gantry factor
 const gantryVisualCube = new THREE.Mesh(
@@ -291,6 +321,7 @@ const CONTROL_MENU_ITEMS: Record<string, string[]> = {
   'action-grasp':             ['owner', 'full', 'limited_driver'],
   'action-toggle-orbit-person':['owner', 'full', 'limited_driver'],
   'action-full-cal':          ['owner', 'full'],
+  'action-restore-swing':     ['owner', 'full'],
   'action-dataset':           ['owner', 'full'],
   'action-collect-images':    ['owner', 'full'],
   'action-update-firmware':   ['owner', 'full'],
@@ -903,6 +934,7 @@ function connect(wsUrl: string) {
         else if (update.gantrySightings) sightingsManager.handleSightings(update.gantrySightings);
         else if (update.popMessage) showPopup(update.popMessage);
         else if (update.namedPosition) handleNamedPosition(update.namedPosition);
+        else if (update.zones) zoneEditor.setZones(update.zones.zones ?? []);
         else if (update.videoReady) handleVideoReady(update.videoReady);
         else if (update.uplinkStatus) handleUplinkStatus(update.uplinkStatus);
         else if (update.driverSlotStatus) handleDriverSlotStatus(update.driverSlotStatus);
@@ -1140,21 +1172,25 @@ function updateFloatingLabels() {
     // Named positions shown as generic markers, labeled just above their rings
   const container = document.getElementById('floating-labels-container');
   const shown = new Set<string>();
-  for (const [name, markerPos] of room.genericMarkerLabels()) {
-    let labelEl = namedPositionLabels.get(name);
+  const markerLabels: [string, string, THREE.Vector3][] = [];
+  for (const [name, markerPos] of room.genericMarkerLabels()) markerLabels.push([name, name, markerPos]);
+  // zone names share the map under their own keys so a zone and a marker may have the same name
+  for (const [name, zonePos] of zoneOverlay.labels()) markerLabels.push([`zone:${name}`, name, zonePos]);
+  for (const [key, name, markerPos] of markerLabels) {
+    let labelEl = namedPositionLabels.get(key);
     if (!labelEl && container) {
       labelEl = document.createElement('div');
       labelEl.className = 'floating-label hidden';
       labelEl.textContent = name;
       container.appendChild(labelEl);
-      namedPositionLabels.set(name, labelEl);
+      namedPositionLabels.set(key, labelEl);
     }
     if (!labelEl) continue;
     pos.copy(markerPos);
     pos.y += 0.1;
     pos.project(camera);
     if (pos.z > 1) continue;
-    shown.add(name);
+    shown.add(key);
     labelEl.classList.remove('hidden');
     const x = (pos.x * halfWidth) + halfWidth;
     const y = -(pos.y * halfHeight) + halfHeight;
@@ -1167,17 +1203,23 @@ function updateFloatingLabels() {
 
     // Gripper
   const gripperLabelEl = document.getElementById('label-gripper-force');
-  if (gripper.grommet_pos && gripperLabelEl) {
-    pos.copy(gripper.grommet_pos);
-    pos.add(down15cm);
-    pos.project(camera);
-
+  const dockFeed = gripGaugeDocked() ? document.getElementById('gripper') : null;
+  if (gripperLabelEl && (dockFeed || gripper.grommet_pos)) {
     gripperLabelEl.classList.remove('hidden');
-    const x = (pos.x * halfWidth) + halfWidth;
-    const y = -(pos.y * halfHeight) + halfHeight;
-
-        // Positioned centered below the gripper so it's near the fingers.
-    gripperLabelEl.style.transform = `translate(${x - 25}px, ${y}px)`;
+    gripperLabelEl.classList.toggle('floating-gauge-docked', !!dockFeed);
+    if (dockFeed) {
+      // Centered in the strip left free under the expanded gripper feed.
+      const r = dockFeed.getBoundingClientRect();
+      gripperLabelEl.style.transform = `translate(calc(${r.left + r.width / 2}px - 50%), calc(${r.bottom + GRIP_GAUGE_STRIP_PX / 2}px - 50%))`;
+    } else {
+      pos.copy(gripper.grommet_pos!);
+      pos.add(down15cm);
+      pos.project(camera);
+      const x = (pos.x * halfWidth) + halfWidth;
+      const y = -(pos.y * halfHeight) + halfHeight;
+      // Positioned centered below the gripper so it's near the fingers.
+      gripperLabelEl.style.transform = `translate(${x - 25}px, ${y}px)`;
+    }
     const fillEl = document.getElementById('gripper-force-fill');
     const targetEl = document.getElementById('gripper-force-target');
 
@@ -1231,17 +1273,7 @@ window.addEventListener('resize', () => {
   composer.setSize(window.innerWidth, window.innerHeight);
   gtaoPass.setSize(window.innerWidth, window.innerHeight);
   outlinePass.setSize(window.innerWidth, window.innerHeight);
-  if (expandedFeedId) {
-    const panelRight = document.getElementById('panel-right');
-    const feed = document.getElementById(expandedFeedId);
-    if (panelRight && feed) {
-      const rect = panelRight.getBoundingClientRect();
-      feed.style.left = `${rect.left}px`;
-      feed.style.top = `${rect.top}px`;
-      feed.style.width = `${rect.width}px`;
-      feed.style.height = `${rect.height}px`;
-    }
-  }
+  layoutExpandedFeed();
 });
 
 //  ===== telemetry update handlers =====
@@ -1252,6 +1284,7 @@ function handleNewAnchorPoses(data: nf.telemetry.IAnchorPoses) {
   if (wallCables.length === 0) {
     wallCables.push(new Cable(scene));
     wallCables.push(new Cable(scene));
+    applyCableColors();
   }
   // Only a message that actually carries tilts may replace them: an omitted repeated field
   // decodes as an empty array, and letting that through erases what setup telemetry sent.
@@ -1845,7 +1878,9 @@ function handleTensionRegulationState(data: nf.telemetry.ITensionRegulationState
 }
 
 function handleTorqueState(data: nf.telemetry.ITorqueState) {
-  setMenuToggleState('action-toggle-torque', data.enabled ?? false);
+  torqueEnabled = data.enabled ?? false;
+  setMenuToggleState('action-toggle-torque', torqueEnabled);
+  applyCableColors();
 }
 
 // Parked or ready, next to the online status. Hidden until a parking location is recorded,
@@ -2177,6 +2212,7 @@ function initRunMenu() {
     closeMenus();
     openFullCalOverlay();
   });
+  bindCommand('action-restore-swing',  Command.COMMAND_RESTORE_SWING_CANCELLATION);
   bindCommand('action-half-cal',       Command.COMMAND_HALF_CAL);
   bindCommand('action-grasp',          Command.COMMAND_GRASP);
   bindCommand('action-dataset',        Command.COMMAND_SUBMIT_TARGETS_TO_DATASET);
@@ -2246,6 +2282,13 @@ function initRunMenu() {
       propsKnob.classList.toggle('status-offline', !visible);
     });
   }
+
+  document.getElementById('action-toggle-edit-zones')?.addEventListener('click', (e) => {
+    // Keep the menu open: the document-level handler closes it on any click.
+    e.stopPropagation();
+    if (!canSendControl()) return; // spectators can't save an edit
+    zoneEditor.setActive(!zoneEditor.active);
+  });
 
   document.getElementById('action-get-ticket')?.addEventListener('click', () => {
     closeMenus();
@@ -2938,7 +2981,6 @@ function initSharePanel() {
 initSharePanel();
 
 // --- Video Feed Expand ---
-let expandedFeedId: string | null = null;
 const ALL_FEED_IDS = ['firstOverhead', 'secondOverhead', 'gripper'];
 
 function expandFeed(feedId: string, perspective: number) {
@@ -2952,22 +2994,50 @@ function expandFeed(feedId: string, perspective: number) {
   }
 
   panelRight.classList.add('panel-right-expanded');
-  const rect = panelRight.getBoundingClientRect(); // measured after grid reflow
+  expandedFeedId = feedId;
+  layoutExpandedFeed(); // measured after grid reflow
   feed.style.position = 'fixed';
-  feed.style.left = `${rect.left}px`;
-  feed.style.top = `${rect.top}px`;
-  feed.style.width = `${rect.width}px`;
-  feed.style.height = `${rect.height}px`;
   feed.style.zIndex = '50';
-  feed.style.aspectRatio = 'unset';
   feed.style.borderRadius = '12px';
 
   panelRight.style.overflowY = 'hidden';
   feed.querySelector<HTMLElement>('.feed-expand-btn')?.classList.add('hidden');
   feed.querySelector<HTMLElement>('.feed-collapse-btn')?.classList.remove('hidden');
 
-  expandedFeedId = feedId;
   setPerspective(perspective);
+}
+
+function gripGaugeDocked(): boolean {
+  return expandedFeedId === 'gripper';
+}
+
+// Largest box at the feed's native aspect ratio that fits in #panel-right, which spans the
+// space between header and footer while expanded. The gripper feed also reserves a strip
+// under it for the grip gauge. Centered in the panel.
+function layoutExpandedFeed() {
+  if (!expandedFeedId) return;
+  const panelRight = document.getElementById('panel-right');
+  const feed = document.getElementById(expandedFeedId);
+  if (!panelRight || !feed) return;
+  const rect = panelRight.getBoundingClientRect();
+  const strip = gripGaugeDocked() ? GRIP_GAUGE_STRIP_PX : 0;
+  const ratio = feedAspectRatio(feed);
+  const availH = Math.max(0, rect.height - strip);
+  const width = Math.min(rect.width, availH * ratio);
+  const height = width / ratio;
+  // The rects are in screen px but the feed lives inside #ui-layer's CSS zoom, which
+  // scales whatever we write, so undo it.
+  const zoom = (feed as any).currentCSSZoom ?? 1;
+  feed.style.left = `${(rect.left + (rect.width - width) / 2) / zoom}px`;
+  feed.style.top = `${(rect.top + (availH - height) / 2) / zoom}px`;
+  feed.style.width = `${width / zoom}px`;
+  feed.style.height = `${height / zoom}px`;
+}
+
+// Width / height from the feed's CSS aspect-ratio (e.g. "16 / 9"); 16:9 if unset.
+function feedAspectRatio(feed: HTMLElement): number {
+  const m = getComputedStyle(feed).aspectRatio.match(/([\d.]+)\s*\/\s*([\d.]+)/);
+  return m ? parseFloat(m[1]) / parseFloat(m[2]) : 16 / 9;
 }
 
 function collapseFeed() {
@@ -3199,6 +3269,8 @@ window.addEventListener('pointermove', (event) => {
     clearHover();
     return;
   }
+  // while editing zones the pointer is the zone editor's
+  if (zoneEditor.active) return;
 
   mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
   mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
@@ -3287,6 +3359,7 @@ window.addEventListener('pointermove', (event) => {
 window.addEventListener('click', (event) => {
   if (event.target !== renderer.domElement) return;
   if (pressDragged) return;
+  if (zoneEditor.active) return;
   raycaster.setFromCamera(mouse, camera);
   const intersects = raycaster.intersectObjects(scene.children, true);
   if (currentHoverType) {

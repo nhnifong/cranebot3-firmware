@@ -53,6 +53,7 @@ CONSTANT_RETAIN_KEYS = (
     'task_status',
     'parking_state',
     'motion_task_status',
+    'zones',
 )
 
 

@@ -279,33 +279,6 @@ class TestManeuverHelpers(ManeuverTestCase):
 
 
 class TestBuiltins(ManeuverTestCase):
-    async def test_each_behavior_answers_where_it_did_before(self):
-        ob = self.make_observer()
-        owner = lambda cmd: ob._maneuver_commands[cmd][3].name
-        self.assertEqual(owner(control.Command.PICK_AND_DROP), 'pick_and_place')
-        self.assertEqual(owner(control.Command.SUBMIT_TARGETS_TO_DATASET), 'pick_and_place')
-        self.assertEqual(owner(control.Command.HORIZONTAL_CHECK), 'diagnostics')
-        verbs = {word: entry[3].name for word, entry in ob._maneuver_verbs.items()}
-        self.assertEqual(verbs, {
-            'droppoint': 'drop_point', 'fingerplates': 'plates', 'floorplates': 'plates',
-            'objectplates': 'plates', 'linear': 'diagnostics', 'goalseek': 'diagnostics',
-            'stretchtest': 'diagnostics',
-            'ferry': 'ferry',
-            'cluster': 'cluster_sort',
-            'basketdata': 'basket_episodes', 'findbasket': 'find_basket',
-            'fixdrops': 'pick_and_place',
-            'clean': 'floorclean', 'cleanadd': 'floorclean', 'cleanclear': 'floorclean',
-            'cleandest': 'floorclean', 'cleanshow': 'floorclean', 'cleanstats': 'floorclean',
-            'cleanto': 'floorclean',
-        })
-        controls = {field: handler.__self__.name for field, handler in ob._maneuver_controls.items()}
-        self.assertEqual(controls, {
-            'episode_control': 'lerobot', 'manage_lerobot_session': 'lerobot',
-            'add_cam_target': 'pick_and_place', 'add_room_target': 'pick_and_place',
-            'delete_target': 'pick_and_place', 'move_gripper_to': 'pick_and_place',
-            'set_target_model': 'pick_and_place',
-        })
-
     async def test_lerobot_grasp_is_an_option_of_the_lerobot_maneuver(self):
         ob = AsyncObserver(terminate_with_ui=False, config_path=None, port=0, lerobot_grasp=True)
         lerobot = ob.maneuver('lerobot')

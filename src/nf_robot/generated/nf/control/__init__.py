@@ -24,6 +24,7 @@ __all__ = (
     "SetPoint",
     "SetSwingCancellation",
     "SetTargetModel",
+    "SetZones",
     "SingleComponentAction",
     "TargetModelAction",
 )
@@ -145,6 +146,12 @@ class Command(betterproto2.Enum):
     Stop locating the person.
     """
 
+    RESTORE_SWING_CANCELLATION = 26
+    """
+    Re-measure the gripper's spin, check that swing cancellation damps, and tune its latency
+    if it does not. Needs textured floor under the gripper, but no calibration cards.
+    """
+
     HORIZONTAL_CHECK = 6
     """
     =====  Commands intended only for diagnostics =====
@@ -198,6 +205,7 @@ class Command(betterproto2.Enum):
             23: "COMMAND_RECORD_DROP",
             24: "COMMAND_ENABLE_PERSON_LOCATOR",
             25: "COMMAND_DISABLE_PERSON_LOCATOR",
+            26: "COMMAND_RESTORE_SWING_CANCELLATION",
             6: "COMMAND_HORIZONTAL_CHECK",
             7: "COMMAND_COLLECT_GRIPPER_IMAGES",
             8: "COMMAND_SHUTDOWN",
@@ -229,6 +237,7 @@ class Command(betterproto2.Enum):
             "COMMAND_RECORD_DROP": 23,
             "COMMAND_ENABLE_PERSON_LOCATOR": 24,
             "COMMAND_DISABLE_PERSON_LOCATOR": 25,
+            "COMMAND_RESTORE_SWING_CANCELLATION": 26,
             "COMMAND_HORIZONTAL_CHECK": 6,
             "COMMAND_COLLECT_GRIPPER_IMAGES": 7,
             "COMMAND_SHUTDOWN": 8,
@@ -603,6 +612,10 @@ class ControlItem(betterproto2.Message):
         19, betterproto2.TYPE_MESSAGE, optional=True, group="payload"
     )
 
+    set_zones: "SetZones | None" = betterproto2.field(
+        20, betterproto2.TYPE_MESSAGE, optional=True, group="payload"
+    )
+
 
 default_message_pool.register_message("nf.control", "ControlItem", ControlItem)
 
@@ -818,6 +831,22 @@ class SetTargetModel(betterproto2.Message):
 
 
 default_message_pool.register_message("nf.control", "SetTargetModel", SetTargetModel)
+
+
+@dataclass(eq=False, repr=False)
+class SetZones(betterproto2.Message):
+    """
+    Replace every keep out and keep in zone in the robot's config, as edited in the 3D view.
+    Always the whole list. The robot rejects it if any zone is invalid, and either way
+    answers with the zones it has.
+    """
+
+    zones: "list[_common__.Zone]" = betterproto2.field(
+        1, betterproto2.TYPE_MESSAGE, repeated=True
+    )
+
+
+default_message_pool.register_message("nf.control", "SetZones", SetZones)
 
 
 @dataclass(eq=False, repr=False)

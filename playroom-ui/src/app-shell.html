@@ -197,6 +197,24 @@
             </div>
           </div>
         </div>
+        <!-- Shown in place of the targets while zones are being edited -->
+        <div id="zone-panel">
+          <div class="panel-header-row">
+            <h2>Zones</h2>
+          </div>
+          <div class="zone-add-row">
+            <span class="zone-add-label zone-keep-out">Keep out</span>
+            <button class="header-back-btn" data-add-zone="out box" title="Add a keep out box under the center of the 3D view.">+ Box</button>
+            <button class="header-back-btn" data-add-zone="out circle" title="Add a keep out circle under the center of the 3D view.">+ Circle</button>
+          </div>
+          <div class="zone-add-row">
+            <span class="zone-add-label zone-keep-in">Keep in</span>
+            <button class="header-back-btn" data-add-zone="in box" title="Add a keep in box under the center of the 3D view.">+ Box</button>
+            <button class="header-back-btn" data-add-zone="in circle" title="Add a keep in circle under the center of the 3D view.">+ Circle</button>
+          </div>
+          <div id="zone-list"></div>
+          <div class="zone-help">Drag a face of a zone in the 3D view to resize it. Escape stops editing.</div>
+        </div>
       </aside>
 
       <!-- Right Panel: Video Feeds -->
@@ -253,6 +271,10 @@
               <span>Room props</span>
               <div class="toggle-track"><div id="toggle-props-indicator" class="toggle-knob status-offline"></div></div>
             </div>
+            <div id="action-toggle-edit-zones" class="menu-item menu-item-toggle" title="Drag the faces of keep out and keep in zones in the 3D view to resize them. Each change is saved to the robot. Escape turns this off.">
+              <span>Edit zones</span>
+              <div class="toggle-track"><div id="toggle-edit-zones-indicator" class="toggle-knob status-offline"></div></div>
+            </div>
             <div id="action-theme" class="menu-item menu-section-header" title="Choose the color scheme used by the panels and the 3D view.">Theme</div>
             <div id="action-parking" class="menu-item menu-section-header">Parking</div>
             <div id="action-maintenance" class="menu-item menu-section-header">Calibration and Maintenance</div>
@@ -282,6 +304,7 @@
             <div class="menu-separator"></div>
 
             <div id="action-full-cal" class="menu-item" title="Run full calibration using the origin cards.">Full Calibration</div>
+            <div id="action-restore-swing" class="menu-item" title="Re-measure the gripper's spin, check that swing cancellation works, and retune it if it doesn't. No cards needed. Start with the gripper 0.25 to 2 m above textured floor, with open space around it.">Restore Swing Cancellation</div>
             <div id="action-dataset" class="menu-item" title="Save the current floor view and the targets you placed on it as training data for the targeting model.">Add targets to dataset</div>
             <div id="action-collect-images" class="menu-item">Collect Gripper Images</div>
             <div id="action-update-firmware" class="menu-item" title="Run pip install --upgrade nf_robot[pi] on all connected robot components.">Update Firmware on Components</div>
@@ -293,7 +316,7 @@
               <span>Tension reg</span>
               <div class="toggle-track"><div id="toggle-tension-reg-indicator" class="toggle-knob"></div></div>
             </div>
-            <div id="action-shutdown-components" class="menu-item" title="Halt every connected component cleanly so its power can be cut without corrupting the SD card.">Shut Down Components</div>
+            <div id="action-shutdown-components" class="menu-item" title="Halt every connected component cleanly so its power can be cut without corrupting the SD card.">⏻ Shut Down Components</div>
             <div id="action-get-ticket" class="menu-item" title="Request a temporary auth ticket for accessing the robot's video streams directly.">Get Stream Ticket</div>
             <div id="action-toggle-named-positions" class="menu-item menu-item-toggle" title="Show every other named position the robot reports (parking spot, drop position, basket fixes...) as a labeled ring in the 3D view.">
               <span>Other named positions</span>
@@ -371,7 +394,7 @@
         <div class="footer-spacer"></div>
 
         <!-- How-to messages -->
-        <div class="footer-stats-group">
+        <div class="footer-stats-group footer-help">
           <div class="stat-line">
             <strong id="how-to"></strong>
           </div>

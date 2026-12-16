@@ -15,7 +15,7 @@ import pytest
 # threshold are left alone because they are load-bearing at real time scale:
 #   - short yields that let real websocket telemetry round-trip back to the test
 #   - a test server's heartbeat whose 0.9s spacing must stay slower than a 0.1s check window
-#   - waits for a server timeout that is measured against the real time.time() clock
+#   - waits for a server timeout that is measured against the real monotonic clock
 #     (e.g. gripper ACTION_TIMEOUT=0.2), which scaling the wait alone would desync
 # The observer suites have no such sub-second load-bearing sleeps and need their 0.5s
 # polling ticks compressed, so they use a lower threshold than the client/server suites.
@@ -33,7 +33,7 @@ _SLEEP_SCALED_MODULES = (
 #   - test_line_record relies on the test server's 0.9s heartbeat staying slower than its
 #     own 0.1s check window, so the heartbeat doesn't overwrite the record under test.
 #   - test_wrist_speed_timeout_safety waits for a server timeout measured against the real
-#     time.time() clock (ACTION_TIMEOUT=0.2); scaling that wait alone desyncs it.
+#     monotonic clock (ACTION_TIMEOUT=0.2); scaling that wait alone desyncs it.
 # Both are already sub-second, so leaving them at real speed costs little.
 _SLEEP_SCALE_EXCLUDE = (
     "test_line_record",

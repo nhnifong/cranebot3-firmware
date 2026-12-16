@@ -253,8 +253,8 @@ class DamiaoSpoolController:
 
             self.motor.send_cmd_vel(target_velocity=0.0)
 
-            start_time = time.time()
-            last_time = start_time
+            # intervals on the monotonic clock, which a clock step can't move
+            last_time = time.monotonic()
             smooth_torque = 0
             smooth_mute = 1
             twopi = 2*math.pi
@@ -264,7 +264,9 @@ class DamiaoSpoolController:
                     time.sleep(0.2)
                     continue
 
-                loop_start = time.time()
+                loop_start = time.monotonic()
+                # the wall time this pass's records are stamped with
+                record_time = time.time()
                 dt = loop_start - last_time
                 if dt <= 0:
                     dt = 1e-4  # Prevent zero division errors if loop runs too fast
@@ -331,7 +333,7 @@ class DamiaoSpoolController:
                         logging.info(f'cur_len {self.last_length}')
 
                 # accumulate these. parent class will send them on the websocket at it's own rate
-                row = (loop_start, self.last_length, current_line_speed, self.last_tension)
+                row = (record_time, self.last_length, current_line_speed, self.last_tension)
                 self.record.append(row)
                 # bound the buffer: nothing drains it while no client is connected
                 overflow = len(self.record) - self.conf['DATA_LEN']
@@ -392,7 +394,7 @@ class DamiaoSpoolController:
                     # torque and velocity in this spool's frame, hold in the motor's. the tail is
                     # what the regulator aimed for: which tension (a REG_ constant), its value,
                     # the friction the soft mute credited, and the correction speed it added.
-                    self.diag.append((loop_start, motor_torque, hold, motor_vel, self.meters_per_rev,
+                    self.diag.append((record_time, motor_torque, hold, motor_vel, self.meters_per_rev,
                                       self.aim_line_speed, applied_mute, wanted_line_speed,
                                       int(self.tension_reg_enabled), mute_tension,
                                       self.last_tension, reg_mode, target, credit, correction))
@@ -402,7 +404,7 @@ class DamiaoSpoolController:
 
                 self.motor.send_cmd_vel(target_velocity=wanted_motor_vel*self.direction)
 
-                time_to_sleep = 1.0 / self.conf['LOOP_FREQ_HZ'] - (time.time() - loop_start)
+                time_to_sleep = 1.0 / self.conf['LOOP_FREQ_HZ'] - (time.monotonic() - loop_start)
                 if time_to_sleep > 0:
                     time.sleep(time_to_sleep)
         finally:

@@ -249,6 +249,8 @@ class RobotComponentServer:
 
             # send on websocket
             if self.update != {}:
+                # for the host's estimate of this clock's offset (host/clock_sync.py)
+                self.update['sent_at'] = time.time()
                 await ws.send(json.dumps(self.update))
             self.update = {}
 

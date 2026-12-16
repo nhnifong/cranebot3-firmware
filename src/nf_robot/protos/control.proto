@@ -53,6 +53,9 @@ enum Command {
   COMMAND_ENABLE_PERSON_LOCATOR = 24;
   // Stop locating the person.
   COMMAND_DISABLE_PERSON_LOCATOR = 25;
+  // Re-measure the gripper's spin, check that swing cancellation damps, and tune its latency
+  // if it does not. Needs textured floor under the gripper, but no calibration cards.
+  COMMAND_RESTORE_SWING_CANCELLATION = 26;
 
   // =====  Commands intended only for diagnostics =====
 
@@ -164,6 +167,13 @@ message AddTargetInRoom {
   // Floor position in room space, meters.
   float x = 1;
   float y = 2;
+}
+
+// Replace every keep out and keep in zone in the robot's config, as edited in the 3D view.
+// Always the whole list. The robot rejects it if any zone is invalid, and either way
+// answers with the zones it has.
+message SetZones {
+  repeated nf.common.Zone zones = 1;
 }
 
 message DeleteTarget {
@@ -299,6 +309,7 @@ message ControlItem {
     PopupAck popup_ack = 17;
     nf.common.RelayCreds addRelayCreds = 18;
     AddTargetInRoom add_room_target = 19;
+    SetZones set_zones = 20;
   }
 }
 

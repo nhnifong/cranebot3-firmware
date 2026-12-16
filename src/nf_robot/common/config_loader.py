@@ -110,6 +110,11 @@ def create_default_config() -> nf_config.StringmanPilotConfig:
     # Swing cancellation
     config.swing_latency = 0.18 # seconds
 
+    # Gantry motion smoothing, see INPUT_SHAPERS, GANTRY_ACCEL_LIMIT_MPS2 and ACCEL_SINK_GAIN_S in observer.py
+    config.input_shaper = 'zvd'
+    config.gantry_accel_limit = 0.9 # m/s^2
+    config.accel_sink_gain = 0.07 # seconds
+
     # tension safety in newtons
     # ~18 is low enough that it gives up near the ceiling with no payload
     # ~28 is enough to lift 2kg in an average room but you have to pull really hard at the ceiling empty to trigger it.
@@ -194,6 +199,12 @@ def load_config(path: Path=DEFAULT_CONFIG_PATH) -> nf_config.StringmanPilotConfi
                 c.last_route_destination = default.last_route_destination
             if c.pick_and_place is None:
                 c.pick_and_place = default.pick_and_place
+            if c.input_shaper is None:
+                c.input_shaper = default.input_shaper
+            if c.gantry_accel_limit is None:
+                c.gantry_accel_limit = default.gantry_accel_limit
+            if c.accel_sink_gain is None:
+                c.accel_sink_gain = default.accel_sink_gain
 
             # Migrate the deprecated has_been_calibrated bool to calibrated_status.
             # Older configs won't have calibrated_status set, so it will still be at its

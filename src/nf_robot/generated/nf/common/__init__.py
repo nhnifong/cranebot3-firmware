@@ -6,6 +6,7 @@
 __all__ = (
     "AnchorType",
     "CalibratedStatus",
+    "Circle",
     "EpCommand",
     "EpisodeControl",
     "LerobotSessionStatus",
@@ -14,7 +15,10 @@ __all__ = (
     "Pose",
     "RelayCreds",
     "RoutePoint",
+    "Vec2",
     "Vec3",
+    "Zone",
+    "ZoneKind",
 )
 
 from dataclasses import dataclass
@@ -334,6 +338,45 @@ class RoutePoint(betterproto2.Enum):
         }
 
 
+class ZoneKind(betterproto2.Enum):
+    KEEP_OUT = 0
+    """
+    The gripper may not enter this zone.
+    """
+
+    KEEP_IN = 1
+    """
+    The gripper may not leave this zone. With several keep in zones it must stay inside at
+    least one of them.
+    """
+
+    @classmethod
+    def betterproto_value_to_renamed_proto_names(cls) -> dict[int, str]:
+        return {
+            0: "ZONEKIND_KEEP_OUT",
+            1: "ZONEKIND_KEEP_IN",
+        }
+
+    @classmethod
+    def betterproto_renamed_proto_names_to_value(cls) -> dict[str, int]:
+        return {
+            "ZONEKIND_KEEP_OUT": 0,
+            "ZONEKIND_KEEP_IN": 1,
+        }
+
+
+@dataclass(eq=False, repr=False)
+class Circle(betterproto2.Message):
+    center: "Vec2 | None" = betterproto2.field(
+        1, betterproto2.TYPE_MESSAGE, optional=True
+    )
+
+    radius: "float" = betterproto2.field(2, betterproto2.TYPE_FLOAT)
+
+
+default_message_pool.register_message("nf.common", "Circle", Circle)
+
+
 @dataclass(eq=False, repr=False)
 class EpisodeControl(betterproto2.Message):
     """
@@ -472,6 +515,20 @@ default_message_pool.register_message("nf.common", "RelayCreds", RelayCreds)
 
 
 @dataclass(eq=False, repr=False)
+class Vec2(betterproto2.Message):
+    """
+    A point on the floor plan, room coordinates in meters.
+    """
+
+    x: "float" = betterproto2.field(1, betterproto2.TYPE_FLOAT)
+
+    y: "float" = betterproto2.field(2, betterproto2.TYPE_FLOAT)
+
+
+default_message_pool.register_message("nf.common", "Vec2", Vec2)
+
+
+@dataclass(eq=False, repr=False)
 class Vec3(betterproto2.Message):
     """
     When representing robot world space, Z is up
@@ -485,3 +542,47 @@ class Vec3(betterproto2.Message):
 
 
 default_message_pool.register_message("nf.common", "Vec3", Vec3)
+
+
+@dataclass(eq=False, repr=False)
+class Zone(betterproto2.Message):
+    """
+    A region the gantry and gripper are kept out of or kept inside of. It is a vertical
+    extrusion: a horizontal outline (polygon or circle, exactly one) between two heights.
+    It applies to the whole vertical span from the gantry down to the gripper's fingertips.
+    See docs/keep_out_zones.md.
+    """
+
+    name: "str" = betterproto2.field(1, betterproto2.TYPE_STRING)
+    """
+    Shown in the UI and in log messages.
+    """
+
+    kind: "ZoneKind" = betterproto2.field(
+        2, betterproto2.TYPE_ENUM, default_factory=lambda: ZoneKind(0)
+    )
+
+    polygon: "list[Vec2]" = betterproto2.field(
+        3, betterproto2.TYPE_MESSAGE, repeated=True
+    )
+    """
+    Corners of the outline in order, either winding. At least three.
+    """
+
+    circle: "Circle | None" = betterproto2.field(
+        4, betterproto2.TYPE_MESSAGE, optional=True
+    )
+
+    z_min: "float | None" = betterproto2.field(
+        5, betterproto2.TYPE_FLOAT, optional=True
+    )
+    """
+    Height limits in meters. Unset means unbounded below or above.
+    """
+
+    z_max: "float | None" = betterproto2.field(
+        6, betterproto2.TYPE_FLOAT, optional=True
+    )
+
+
+default_message_pool.register_message("nf.common", "Zone", Zone)
