@@ -175,7 +175,7 @@ Things worth copying from it:
 | `set_startup_sequence(names)` | Startup step names an `auto_start` robot runs in order once every component connects. The default is `['unpark', 'pick_and_place', 'park']`. Names are checked when `main()` starts. |
 | `await main()` | Runs until shutdown, then closes everything. |
 
-Built-in maneuvers are `parking`, `drop_point`, `lerobot`, `pick_and_place`, `plates`, `diagnostics`, `ferry`, `cluster_sort`, `basket_episodes` and `find_basket`. Built-in startup steps are `unpark`, `park` and `pick_and_place`.
+Built-in maneuvers are `parking`, `drop_point`, `lerobot`, `pick_and_place`, `plates`, `diagnostics`, `ferry`, `cluster_sort`, `basket_episodes`, `find_basket`, `floor_clean`, `dodge` and `restore_swing_cancellation`. Built-in startup steps are `unpark`, `park` and `pick_and_place`.
 
 ### `nf_robot.host.maneuver`
 
@@ -209,7 +209,7 @@ Built-in maneuvers are `parking`, `drop_point`, `lerobot`, `pick_and_place`, `pl
 | `settings_json` / `save_settings_json(value)` | The same, stored as JSON. `settings_json` is `None` until something is saved. |
 | `data` / `save_data()` | The typed `config_field` section, for maneuvers inside nf_robot. |
 | `velocity_key(sub='')` | `'maneuver:<name>[:<sub>]'`, a `move_direction_speed` source key of your own. |
-| `progress(percent, action)` / `finish(action='')` | Operation progress in the UI under `title`. `finish` sends 100%. |
+| `progress(percent, action)` / `finish(action='')` | Operation progress in the UI under `title`. `finish` clears the bar without a popup; call `notify` if the result is worth one. |
 | `notify(message)` | A popup. |
 | `report(kind, image=None, **fields)` | A report for an agent watching through MCP: a `report` event with JSON-able fields and an optional RGB image. |
 | `await ask(message, buttons=None, timeout=None)` | A popup with buttons. Returns the index of the button pressed, or `None` on timeout. |
@@ -337,6 +337,10 @@ Coroutines marked *motion* move the robot and may be cancelled at any `await`.
 | `servo_center_offset(max_age=0.5)` | Meters between the jaws and the object `servo_center` is steering for, or `None` if no object is confidently seen or it is not running. |
 | `prefer_swing_cancellation()` | An async context manager: swing cancellation on for the block, if verified. |
 | `set_swing_cancellation(enabled)` | Returns whether it was on. |
+| `await verify_swing_cancellation(log_context, popup_context=None)` | *Motion.* Induce a swing, see whether cancellation damps it, save the verdict in `config.swing_cancellation_verified`, and leave cancellation on only if it passed. Returns the verdict. |
+| `swing_calibration()` / `await restore_swing_calibration(saved)` | Take the settings swing cancellation works from (spin, latency, pole, verdict), and put them back if new ones turn out no better. |
+| `await recover_spin(check_swing_cancellation=True)` | *Motion.* Re-measure the gripper's spin against the floor by flying a slow circle. Returns the correction in radians, or `None` on failure. |
+| `await calibrate_swing_latency(progress_range=None, progress_name='Calibration')` | *Motion.* Tune and save the swing cancellation latency. Returns it, or `None` on failure. |
 | `await half_auto_calibration()` | *Motion.* Re-tension and re-reference the lines from the cameras' view of the gantry. |
 | `await invoke_motion_task(coro, owner=None, safety=None, cancel_reason='replaced', cancel_detail=None)` | Start `coro` as the motion task, cancelling the current one, and return its task. The cancelled task's `MotionResult` gets `cancel_reason`, and its message ends "because {cancel_detail}". Returns `None` if it was refused because the robot is parked. Not from inside a motion task. |
 | `current_motion_task()` | A `RunningMotion` for the task running now, or `None`. |

@@ -72,7 +72,7 @@ from nf_robot.host.telemetry_manager import TelemetryManager, LOCAL, normalize_c
 from nf_robot.host.webui_server import WebUiServer
 from nf_robot.host.maneuver import (SafetyPolicy, OverTension, RESERVED_KEY_PREFIXES, ItemImage,
                                     DROP_POSITION_NAME, PREDICTED_DROP_NAME, ROUTE_POINT_TAG_NAMES,
-                                    MotionResult, RunningMotion)
+                                    MotionResult, RunningMotion, SwingCalibration)
 from nf_robot.host.maneuvers import BUILTIN_MANEUVERS
 
 logger = logging.getLogger(__name__)
@@ -1559,6 +1559,21 @@ class AsyncObserver:
         await self.set_pole_type(pole_type)
         return pole_type
 
+    def swing_calibration(self):
+        """The SwingCalibration in use, to hand to restore_swing_calibration if what
+        replaces it turns out no better."""
+        return SwingCalibration(self.config.gripper.frame_room_spin, self.config.swing_latency,
+                                self.config.gripper.pole_type, self.config.swing_cancellation_verified)
+
+    async def restore_swing_calibration(self, saved):
+        """Go back to a SwingCalibration taken earlier, and save it."""
+        # everything but the pole before the first await, so a cancel cannot split them
+        self.config.gripper.frame_room_spin = saved.frame_room_spin
+        self.config.swing_cancellation_verified = saved.verified
+        self._broadcast_swing_latency(saved.swing_latency)
+        self.save_config()
+        await self.set_pole_type(saved.pole_type)
+
     def _broadcast_swing_latency(self, latency):
         """Set config.swing_latency (in memory) and tell the UI. Does not persist;
         callers save_config only once a value is committed."""
@@ -1585,7 +1600,7 @@ class AsyncObserver:
         logger.info(f'Gantry drifted {drift:.2f} m; recentering')
         await self._recenter_gantry(center_pos)
 
-    async def _verify_swing_cancellation(self, log_context, popup_context):
+    async def verify_swing_cancellation(self, log_context, popup_context=None):
         """Re-test swing cancellation against the geometry as it now stands, record the
         verdict, and switch it on only if it passed. True if it did.
 
@@ -1593,9 +1608,13 @@ class AsyncObserver:
         swing (or the safety cap / no reading if it pumped or drifted). Anything that isn't a
         clearly-damped low residual leaves it OFF. The verdict outlives the process:
         prefer_swing_cancellation reads it to decide whether it may turn cancellation on by
-        itself. log_context and popup_context say what changed, for the log and the popup.
+        itself. log_context and popup_context say what changed, for the log and the popup;
+        without popup_context a failure is only logged.
         """
+        # (s) how long passive_safety holds the torque off after a tension trip, and a little
+        TENSION_BACKOFF_S = 1.5
         center_pos = self.gantry_position()
+        self.tension_over_limit = False  # a stale trip would end the test before it started
         residual, aborted = await self._measure_swing_residual(self.config.swing_latency, center_pos)
         self.config.swing_cancellation_verified = (
             residual is not None and residual < swing.VERIFIED_RESIDUAL_RAD)
@@ -1606,8 +1625,15 @@ class AsyncObserver:
         else:
             detail = aborted or (f'{np.degrees(residual):.1f} deg residual' if residual is not None else 'no reading')
             logger.warning(f'Swing cancellation did not damp {log_context} ({detail}); leaving it OFF.')
-            self.send_ui(pop_message=telemetry.Popup(
-                message=f'Swing cancellation did not damp {popup_context} and was left OFF. Re-check the calibration before running.'))
+            self.set_swing_cancellation(False)
+            if popup_context is not None:
+                self.send_ui(pop_message=telemetry.Popup(
+                    message=f'Swing cancellation did not damp {popup_context} and was left OFF. Re-check the calibration before running.'))
+            if aborted == 'tension':
+                # only reached by a task that outlives a trip, which must not move until the
+                # motors hold again
+                await asyncio.sleep(TENSION_BACKOFF_S)
+                self.tension_over_limit = False
         return self.config.swing_cancellation_verified
 
     async def _measure_swing_residual(self, latency, center_pos):
@@ -1820,6 +1846,10 @@ class AsyncObserver:
             self.active_set.discard(SWING_VELOCITY_KEY)
             self.slow_stop_all_spools()
             self.send_ui(swing_cancellation_state=telemetry.SwingCancellationState(enabled=False, present='.'))
+            # Each trial puts its latency in the config, and anything may save the config
+            # meanwhile. Only a result chosen below replaces the original.
+            self._broadcast_swing_latency(original_latency)
+            self.save_config()
             await self._recenter_gantry(center_pos)
 
         if excellent is not None:
@@ -1838,7 +1868,6 @@ class AsyncObserver:
             # too little to choose a latency from, and equally too little to say anything
             # about whether cancellation works here, so the stored verdict is left alone
             logger.warning(f'Swing latency calibration got only {len(all_results)} usable trials; keeping existing value')
-            self._broadcast_swing_latency(original_latency)
             finish(f'Only {len(all_results)} usable trials; keeping swing latency {original_latency:.3f}s')
             return None
 
@@ -5036,8 +5065,8 @@ class AsyncObserver:
                     # This is the last word on the verdict, taken against the refined geometry,
                     # so it overwrites what the latency sweep earlier in this run concluded
                     # against the old one.
-                    await self._verify_swing_cancellation('with refined geometry',
-                                                          'after calibration refinement')
+                    await self.verify_swing_cancellation('with refined geometry',
+                                                         'after calibration refinement')
                 else:
                     logger.warning(f'Only {len(gripper_obs)} of {REQUIRED_GRIPPER_CARDS} gripper card observations; need at least four to refine. Skipping 3rd pass.')
                     # geometry is unchanged, so no damping re-test is needed to restore it, and
@@ -5169,7 +5198,7 @@ class AsyncObserver:
             # left set, the client would go on leaving the room spin out of every heading
             client.calibrating_room_spin = False
 
-    async def recover_spin(self):
+    async def recover_spin(self, check_swing_cancellation=True):
         """Re-measure frame_room_spin without the origin card. This is a motion task.
 
         get_spin is the wrist angle plus frame_room_spin, so a wrong frame_room_spin turns
@@ -5188,7 +5217,10 @@ class AsyncObserver:
         40cm circle beside the gantry, on the side towards the middle of the room. Swing
         cancellation is switched off first, since with the spin wrong it pumps swing rather
         than damping it. Once the spin is corrected it is re-tested as full calibration does,
-        which records swing_cancellation_verified and turns it on only if it damps.
+        which records swing_cancellation_verified and turns it on only if it damps. With
+        check_swing_cancellation False that test and the closing popup are left to the caller.
+
+        Returns the correction in radians, or None if it could not be measured.
         """
         RADIUS_M = 0.20
         SPEED_MPS = 0.03
@@ -5203,7 +5235,9 @@ class AsyncObserver:
 
         client = self.gripper_client
         if client is None or client.last_output_frame is None:
-            logger.warning('Spin recovery needs a connected gripper with its camera running')
+            message = 'Spin recovery needs a connected gripper with its camera running.'
+            logger.warning(message)
+            self.send_ui(pop_message=telemetry.Popup(message=message))
             return None
         laser = self.laser_range()
         if laser is None or not RANGE_M[0] <= laser <= RANGE_M[1]:
@@ -5269,10 +5303,13 @@ class AsyncObserver:
         logger.info(f'Spin recovered: frame_room_spin {np.degrees(before):.1f} -> '
                     f'{np.degrees(self.config.gripper.frame_room_spin):.1f} deg')
 
+        if not check_swing_cancellation:
+            return correction
+
         # the same test full calibration ends with, since the spin is what swing
         # cancellation steers by
-        verified = await self._verify_swing_cancellation('with the recovered spin',
-                                                         'after spin recovery')
+        verified = await self.verify_swing_cancellation('with the recovered spin',
+                                                        'after spin recovery')
         self.send_ui(pop_message=telemetry.Popup(
             message=f'Spin corrected by {np.degrees(correction):+.1f} degrees. '
                     + ('Swing cancellation damps with it and has been turned on. ' if verified else '')

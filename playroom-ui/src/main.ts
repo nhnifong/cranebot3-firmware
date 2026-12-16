@@ -321,6 +321,7 @@ const CONTROL_MENU_ITEMS: Record<string, string[]> = {
   'action-grasp':             ['owner', 'full', 'limited_driver'],
   'action-toggle-orbit-person':['owner', 'full', 'limited_driver'],
   'action-full-cal':          ['owner', 'full'],
+  'action-restore-swing':     ['owner', 'full'],
   'action-dataset':           ['owner', 'full'],
   'action-collect-images':    ['owner', 'full'],
   'action-update-firmware':   ['owner', 'full'],
@@ -2211,6 +2212,7 @@ function initRunMenu() {
     closeMenus();
     openFullCalOverlay();
   });
+  bindCommand('action-restore-swing',  Command.COMMAND_RESTORE_SWING_CANCELLATION);
   bindCommand('action-half-cal',       Command.COMMAND_HALF_CAL);
   bindCommand('action-grasp',          Command.COMMAND_GRASP);
   bindCommand('action-dataset',        Command.COMMAND_SUBMIT_TARGETS_TO_DATASET);

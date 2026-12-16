@@ -53,6 +53,9 @@ enum Command {
   COMMAND_ENABLE_PERSON_LOCATOR = 24;
   // Stop locating the person.
   COMMAND_DISABLE_PERSON_LOCATOR = 25;
+  // Re-measure the gripper's spin, check that swing cancellation damps, and tune its latency
+  // if it does not. Needs textured floor under the gripper, but no calibration cards.
+  COMMAND_RESTORE_SWING_CANCELLATION = 26;
 
   // =====  Commands intended only for diagnostics =====
 

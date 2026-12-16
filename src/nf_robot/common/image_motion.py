@@ -3,14 +3,10 @@
 import cv2
 import numpy as np
 
-# Share of the frame, from the top, that is compared. The rest of a gripper camera frame is
-# fingers and whatever is a hand's width under the camera: the part that slides furthest for
-# a given move and agrees with nothing else in the view.
-GRIPPER_COMPARE_CROP = 0.62
 MIN_MATCHES = 20   # fewer than this and there is nothing to fit a move to
 
 
-def image_shift(reference_gray, live_gray, crop=GRIPPER_COMPARE_CROP, min_matches=MIN_MATCHES):
+def image_shift(reference_gray, live_gray, min_matches=MIN_MATCHES):
     """How far the scene slid between two grayscale frames.
 
     Returns (dx, dy, confidence, inliers): the slide in pixels from reference to live, at the
@@ -23,18 +19,18 @@ def image_shift(reference_gray, live_gray, crop=GRIPPER_COMPARE_CROP, min_matche
     different amounts, and phase correlation - which can only answer with one shift for
     the whole frame - reported peaks of 0.01 on real pairs that were obviously the same
     corner of the room. RANSAC instead picks whichever depth the bulk of the matches
-    agree on and throws the rest out, passing people included. The bottom of the frame
-    is cropped off first, as the nearest and so worst-parallax part of the view.
+    agree on and throws the rest out, passing people included.
+
+    The whole frame is compared, so anything fixed to the camera, such as the gripper's
+    fingers, has to be out of view.
     """
     if live_gray.shape != reference_gray.shape:
         live_gray = cv2.resize(live_gray, (reference_gray.shape[1], reference_gray.shape[0]),
                                interpolation=cv2.INTER_AREA)
-    keep = slice(0, int(reference_gray.shape[0] * crop))
-    reference, live = reference_gray[keep], live_gray[keep]
 
     detector = cv2.ORB_create(nfeatures=1500)
-    ref_kp, ref_desc = detector.detectAndCompute(reference, None)
-    live_kp, live_desc = detector.detectAndCompute(live, None)
+    ref_kp, ref_desc = detector.detectAndCompute(reference_gray, None)
+    live_kp, live_desc = detector.detectAndCompute(live_gray, None)
     if ref_desc is None or live_desc is None or len(ref_kp) < 8 or len(live_kp) < 8:
         return 0.0, 0.0, 0.0, 0
     matches = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(ref_desc, live_desc)
@@ -51,7 +47,7 @@ def image_shift(reference_gray, live_gray, crop=GRIPPER_COMPARE_CROP, min_matche
         return 0.0, 0.0, 0.0, 0
     # read the shift off at the middle of the frame rather than from the transform's own
     # translation, which is measured at the corner and so carries the rotation with it
-    center = np.float32([reference.shape[1] / 2.0, reference.shape[0] / 2.0, 1.0])
+    center = np.float32([reference_gray.shape[1] / 2.0, reference_gray.shape[0] / 2.0, 1.0])
     moved = transform @ center
     agreed = int(inliers.sum())
     return (float(moved[0] - center[0]), float(moved[1] - center[1]),

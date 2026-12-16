@@ -100,6 +100,14 @@ class MotionResult:
         return self.reason in ('tension', 'marker', 'derail')
 
 
+class SwingCalibration(NamedTuple):
+    """The config that swing cancellation works from."""
+    frame_room_spin: float
+    swing_latency: float
+    pole_type: common.PoleType
+    verified: bool              # whether cancellation was seen to damp with it
+
+
 class RunningMotion(NamedTuple):
     name: str
     owner: str | None
@@ -251,10 +259,13 @@ class Maneuver:
         return f'{MANEUVER_KEY_PREFIX}{self.name}' + (f':{sub}' if sub else '')
 
     def progress(self, percent, action):
+        # the UI has room for one popup, so its own at 100% would replace a notify
         self.ob.send_ui(operation_progress=telemetry.OperationProgress(
-            percent_complete=percent, name=self.title or self.name, current_action=action))
+            percent_complete=percent, name=self.title or self.name, current_action=action,
+            suppress_completion_popup=True))
 
     def finish(self, action=''):
+        """Clear the progress bar. Shows nothing; notify if the person needs to know."""
         self.progress(100.0, action)
 
     def report(self, kind, image=None, **fields):
