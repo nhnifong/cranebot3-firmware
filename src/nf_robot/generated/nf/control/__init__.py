@@ -293,6 +293,12 @@ class ComponentAction(betterproto2.Enum):
     the network and only comes back on a power cycle.
     """
 
+    RESET_MOTOR_FAULT = 8
+    """
+    Clear latched faults, such as over temperature, on an Arpeggio anchor's spool motors.
+    A spool may start reeling in as soon as its motor recovers.
+    """
+
     @classmethod
     def betterproto_value_to_renamed_proto_names(cls) -> dict[int, str]:
         return {
@@ -304,6 +310,7 @@ class ComponentAction(betterproto2.Enum):
             5: "COMPONENTACTION_SET_CAM_ANGLE",
             6: "COMPONENTACTION_SET_POLE_TYPE",
             7: "COMPONENTACTION_SHUTDOWN",
+            8: "COMPONENTACTION_RESET_MOTOR_FAULT",
         }
 
     @classmethod
@@ -317,6 +324,7 @@ class ComponentAction(betterproto2.Enum):
             "COMPONENTACTION_SET_CAM_ANGLE": 5,
             "COMPONENTACTION_SET_POLE_TYPE": 6,
             "COMPONENTACTION_SHUTDOWN": 7,
+            "COMPONENTACTION_RESET_MOTOR_FAULT": 8,
         }
 
 

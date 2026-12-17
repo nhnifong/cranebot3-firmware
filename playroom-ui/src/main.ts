@@ -3509,6 +3509,9 @@ function initComponentDetailsPanel() {
   bindCdBtn('btn-cd-relax', (type, index) => {
     if (type === 'Anchor') handleAnchorRelax(index);
   });
+  bindCdBtn('btn-cd-reset-motor-fault', (type, index) => {
+    if (type === 'Anchor') handleResetMotorFault(index);
+  });
   bindCdBtn('btn-cd-set-cam-angle', (type, index) => {
     if (type === 'Anchor') handleSetCamAngle(index);
   });
@@ -3537,6 +3540,13 @@ function handleAnchorTighten(index: number) {
 
 function handleAnchorRelax(index: number) {
   sendSingleComponentAction('Anchor', index, nf.control.ComponentAction.COMPONENTACTION_RELAX);
+}
+
+// Asks first because the recovered motor goes straight back to keeping its line taut.
+function handleResetMotorFault(index: number) {
+  askConfirm(`Reset motor faults on Anchor ${index}? Its spools may start reeling in right away, so check that the lines are clear.`, () => {
+    sendSingleComponentAction('Anchor', index, nf.control.ComponentAction.COMPONENTACTION_RESET_MOTOR_FAULT);
+  });
 }
 
 function handleSetCamAngle(index: number) {

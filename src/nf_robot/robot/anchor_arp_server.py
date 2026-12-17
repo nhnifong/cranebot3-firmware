@@ -53,6 +53,14 @@ IDENTIFY_TONE_S = 0.10       # length of one honk
 IDENTIFY_HONK_GAP_S = 0.07   # silence between honks of the same digit
 IDENTIFY_DIGIT_GAP_S = 0.40  # silence between digits, and what a zero is made of
 
+# Status codes a damiao motor reports in every feedback frame while it is working. Anything
+# else is a fault, which the motor latches: it goes limp and ignores commands until cleared.
+MOTOR_OK_STATUS = (0x0, 0x1)  # disabled, enabled
+
+MOTOR_FAULT_POLL_S = 5
+
+SPOOL_LABELS = ('high', 'low')  # by spool number
+
 # Onboarding signals, as (pitch in Hz or None for a rest, seconds). Kept in the same low
 # octave as identify() for the same CAN deadline reason, and shaped unlike it: identify() is
 # runs of repeated honks, these are short melodies.
@@ -238,6 +246,57 @@ class AnchorArpServer(RobotComponentServer):
         else:
             logging.info('both spool motors answered on their expected CAN ids')
 
+    def motor_faults(self):
+        """{spool_no: fault name} for each motor whose last feedback reported a fault."""
+        faults = {}
+        for spool_no, m in enumerate(self.motors):
+            state = m.state or {}
+            code = state.get('status_code')
+            if code is not None and code not in MOTOR_OK_STATUS:
+                name = state.get('status') or f'status {code:#x}'
+                faults[spool_no] = name.replace('_', ' ').lower()
+        return faults
+
+    async def monitor_motors(self):
+        """Check the motor ids once, then keep the error state in step with motor faults."""
+        await self.check_motor_ids()
+        # an id problem outlasts any motor fault, so it stays in the message alongside them
+        id_error = self.error_state
+        known = {}
+        while self.run_server:
+            faults = self.motor_faults()
+            if faults != known:
+                for spool_no in faults:
+                    # logged rather than reported, since a changing message would count as
+                    # a new error on every degree
+                    state = self.motors[spool_no].state
+                    logging.warning(f'{SPOOL_LABELS[spool_no]} spool motor faulted with rotor at '
+                                    f'{state.get("t_rotor")} C, driver at {state.get("t_mos")} C')
+                problems = [id_error] if id_error else []
+                problems += [f'{SPOOL_LABELS[n]} spool motor fault: {name}'
+                             for n, name in faults.items()]
+                if problems:
+                    self.set_error_state('; '.join(problems))
+                else:
+                    self.clear_error_state()
+                known = faults
+            await asyncio.sleep(MOTOR_FAULT_POLL_S)
+
+    def reset_motor_faults(self):
+        """Clear the latched fault on every faulted motor.
+
+        If that leaves the motor disabled, the tracking loop's next command re-enables it,
+        unless torque is off. Any speed or jog asked for while it was limp is dropped first,
+        but the tension floor still applies, so a slack line is reeled in.
+        """
+        faults = self.motor_faults()
+        if not faults:
+            logging.info('asked to reset motor faults, but no motor reports one')
+        for spool_no, name in faults.items():
+            logging.info(f'clearing {SPOOL_LABELS[spool_no]} spool motor fault: {name}')
+            self.spools[spool_no].setAimSpeed(0)
+            self.motors[spool_no].clear_error()
+
     async def processOtherUpdates(self, updates, tg):
         if 'tighten' in updates:
             spool_no = updates['tighten']
@@ -252,6 +311,8 @@ class AnchorArpServer(RobotComponentServer):
             # The song runs for seconds of blocking sleeps, so it goes on a thread rather
             # than stalling the server's event loop (and its websocket keepalives) for it.
             tg.create_task(asyncio.to_thread(self.identify))
+        if 'reset_motor_fault' in updates:
+            self.reset_motor_faults()
         if 'two_reference_lengths' in updates:
             ref0, ref1 = updates['two_reference_lengths']
             self.spools[0].setReferenceLength(float(ref0))
@@ -313,7 +374,7 @@ class AnchorArpServer(RobotComponentServer):
         return list([
             asyncio.create_task(asyncio.to_thread(spool.trackingLoop))
             for spool in self.spools
-        ]) + [asyncio.create_task(self.check_motor_ids())]
+        ]) + [asyncio.create_task(self.monitor_motors())]
 
     async def tighten(self, spool_no):
         """Reel in until the line holds tension for 3 seconds.

@@ -214,6 +214,9 @@ enum ComponentAction {
   // Halt this one component's Pi so its power can be cut safely. The component drops off
   // the network and only comes back on a power cycle.
   COMPONENTACTION_SHUTDOWN = 7;
+  // Clear latched faults, such as over temperature, on an Arpeggio anchor's spool motors.
+  // A spool may start reeling in as soon as its motor recovers.
+  COMPONENTACTION_RESET_MOTOR_FAULT = 8;
 }
 
 message SingleComponentAction {

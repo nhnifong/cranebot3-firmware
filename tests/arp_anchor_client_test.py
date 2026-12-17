@@ -156,6 +156,18 @@ class TestArpAnchorClient(unittest.IsolatedAsyncioTestCase):
         self.assertLess(abs(stored[0] - time.time()), 1.0)
         await self.clientTearDown()
 
+    async def test_error_state_reaches_the_ui_and_clears(self):
+        await self.clientSetup()
+        for error in ('high spool motor fault: rotor over temp', None):
+            self.ob_mock.send_ui.reset_mock()
+            await self.server_ws.send(json.dumps({'error_state': error}))
+            await asyncio.sleep(0.1)
+            sent = [c.kwargs['component_conn_status'].error_message
+                    for c in self.ob_mock.send_ui.call_args_list
+                    if 'component_conn_status' in c.kwargs]
+            self.assertEqual(sent, [error])
+        await self.clientTearDown()
+
     async def test_abnormal_disconnect(self):
         """Confirm the client's startup() task would return True if the mock server disconnected with ConnectionClosedError"""
 

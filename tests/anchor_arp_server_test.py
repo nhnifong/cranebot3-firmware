@@ -442,6 +442,40 @@ class TestAnchorArpServer(unittest.IsolatedAsyncioTestCase):
         spool.pauseTrackingLoop.assert_called()
         self.server.motors[0].disable.assert_called()
 
+    # ------------------------------------------------------------------ motor faults
+
+    async def next_error_state(self, ws):
+        async with asyncio.timeout(4):
+            while True:
+                update = json.loads(await ws.recv())
+                if 'error_state' in update:
+                    return update['error_state']
+
+    async def test_motor_fault_is_reported_then_reset(self):
+        """A latched fault reaches the client, and resetting it clears only that motor."""
+        high, low = self.server.motors
+        low.state['status_code'] = 1
+        high.state.update(status_code=0xC, status='ROTOR_OVER_TEMP', t_rotor=100.0, t_mos=60.0)
+        high.clear_error.side_effect = lambda: high.state.update(status_code=0, status='DISABLED')
+
+        async with websockets.connect(f"ws://127.0.0.1:{self.port}") as ws:
+            self.assertEqual(await self.next_error_state(ws), 'high spool motor fault: rotor over temp')
+            high.clear_error.assert_not_called()
+
+            await ws.send(json.dumps({'reset_motor_fault': None}))
+            error = await self.next_error_state(ws)
+            while error is not None:
+                error = await self.next_error_state(ws)
+
+        high.clear_error.assert_called_once()
+        low.clear_error.assert_not_called()
+        self.mock_spools[0].setAimSpeed.assert_any_call(0)
+
+    async def test_reset_without_a_fault_touches_no_motor(self):
+        await self.send_command({'reset_motor_fault': None})
+        for motor in self.server.motors:
+            motor.clear_error.assert_not_called()
+
     # ------------------------------------------------------------------ identify
 
     async def test_identify_pauses_loop_sings_address_then_resumes(self):

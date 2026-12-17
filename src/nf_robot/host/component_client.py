@@ -110,10 +110,9 @@ class ComponentClient:
         self.pulled_logs = None
         self.pulled_thermal = None
         # Error state reported by this component, or None if it has not reported one.
-        # The server repeats it once a second for as long as it holds, so this tracks
-        # the current fault rather than a one-shot. Stored and logged for now; nothing
-        # else consumes it yet. Note a component only sends this while it is faulted,
-        # so this never returns to None on its own once set.
+        # The server repeats it once a second for as long as it holds, then sends None when
+        # it clears. Firmware older than that never sends the None, so there an error stays
+        # until the component reconnects. Shown in the UI as conn_status.error_message.
         self.error_state = None
 
         # saved for setup telemetry
@@ -649,6 +648,9 @@ class ComponentClient:
 
     async def receive_loop(self, websocket):
         self.conn_status.websocket_status = telemetry.ConnStatus.CONNECTED
+        # a component that is still faulted says so again within a second
+        self.error_state = None
+        self.conn_status.error_message = None
         self.send_conn_status()
         # loop of a single websocket connection.
         # save a reference to this for send_commands
@@ -708,8 +710,13 @@ class ComponentClient:
                     # repeated by the component every second while it holds, so log the
                     # transitions rather than every repeat
                     if update['error_state'] != self.error_state:
-                        logger.error(f'component {self.address} reports error state: {update["error_state"]}')
-                    self.error_state = update['error_state']
+                        if update['error_state'] is None:
+                            logger.info(f'component {self.address} error state cleared')
+                        else:
+                            logger.error(f'component {self.address} reports error state: {update["error_state"]}')
+                        self.error_state = update['error_state']
+                        self.conn_status.error_message = self.error_state
+                        self.send_conn_status()
                 if 'logs' in update:
                     self.pulled_logs = update['logs']
                 if 'thermal' in update:

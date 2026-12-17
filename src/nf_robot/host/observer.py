@@ -1085,6 +1085,8 @@ class AsyncObserver:
                 ))
             elif item.action == control.ComponentAction.SET_POLE_TYPE and item.pole_type is not None:
                 await self.set_pole_type(item.pole_type)
+            elif item.action == control.ComponentAction.RESET_MOTOR_FAULT:
+                await client.send_commands({'reset_motor_fault': None})
             elif item.action == control.ComponentAction.SHUTDOWN:
                 name = 'the gripper' if item.is_gripper else f'anchor {item.anchor_num}'
                 await self.shutdown_one_bot(client, name)

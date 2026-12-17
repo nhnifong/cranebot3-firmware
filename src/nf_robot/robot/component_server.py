@@ -223,11 +223,14 @@ class RobotComponentServer:
 
     async def stream_error_state(self, ws):
         """Repeat this component's error state to the host once a second for as long as
-        it holds. Sends nothing while healthy, so the host only ever hears about faults.
+        it holds, then send a single None when it clears. Otherwise silent while healthy.
         """
+        reported = None
         while True:
-            if self.error_state is not None:
-                await ws.send(json.dumps({'error_state': self.error_state}))
+            error = self.error_state
+            if error is not None or reported is not None:
+                await ws.send(json.dumps({'error_state': error}))
+            reported = error
             await asyncio.sleep(ERROR_STATE_WS_DELAY)
 
     async def stream_measurements(self, ws):
