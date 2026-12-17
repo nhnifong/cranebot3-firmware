@@ -68,6 +68,12 @@ pi = [
     "pyzbar",
     "damiao-motor",
 ]
+# running Dream-1 policies (ml/dream_one/stringman_adapter.py); install with host
+dream = [
+    "dreamlabs-client>=1.1.12",
+    # the adapter talks to the robot through ml/lerobot/stringman.py. Same pin as dev
+    "lerobot[dataset]==0.7.0",
+]
 # empty: mcp moved into host; kept so "nf_robot[host,mcp]" still resolves
 mcp = []
 
