@@ -319,7 +319,6 @@ const CONTROL_MENU_ITEMS: Record<string, string[]> = {
   'action-record-park':       ['owner', 'full'],
   'action-record-drop':       ['owner', 'full'],
   'action-grasp':             ['owner', 'full', 'limited_driver'],
-  'action-toggle-orbit-person':['owner', 'full', 'limited_driver'],
   'action-full-cal':          ['owner', 'full'],
   'action-restore-swing':     ['owner', 'full'],
   'action-dataset':           ['owner', 'full'],
@@ -1614,8 +1613,7 @@ function showPopup(data: nf.telemetry.IPopup) {
 
 function handleNamedPosition(data: nf.telemetry.INamedObjectPosition) {
   if (!data.name) return;
-  // the point the gripper orbits under gamepad control comes from one of these: the
-  // 'gamepad' apriltag, or the 'person' the robot's person detector reports
+  // 'person', reported by the robot's person detector, is the point the gripper orbits
 
   gamepad.setNamedPosition(data.name, data.position ?? null);
   if (DynamicRoom.hasProp(data.name)) {
@@ -1904,9 +1902,6 @@ function handleAutoTargetingState(data: nf.telemetry.IAutoTargetingState) {
 // online on every uplinkStatus tick, so acting on `online` alone would re-send per tick.
 let wasOnline = false;
 
-// The gripper orbits the detected 'person' rather than the 'gamepad' apriltag.
-let orbitPerson = false;
-
 function updateOnlineStatus(online: boolean) {
   const cameOnline = online && !wasOnline;
   wasOnline = online;
@@ -1946,7 +1941,7 @@ function updateOnlineStatus(online: boolean) {
   // Outside the DOM guard: re-arming the robot doesn't depend on the status elements.
   if (cameOnline) resumeLogForwardingIfOpen();
   // The robot starts with its person locator off, so a reconnect has to ask again.
-  if (cameOnline && orbitPerson) simpleCommand(nf.control.Command.COMMAND_ENABLE_PERSON_LOCATOR);
+  if (cameOnline && currentPerspective === perspPerson) simpleCommand(nf.control.Command.COMMAND_ENABLE_PERSON_LOCATOR);
 }
 
 // Function called when mode changes
@@ -1980,6 +1975,14 @@ function onPerspectiveChanged(mode: number) {
 
 // Helper to handle state change and UI updates
 function setPerspective(mode: number) {
+  // The robot only runs its person locator while some UI is orbiting the person.
+  const wasPerson = currentPerspective === perspPerson;
+  const isPerson = mode === perspPerson;
+  if (isPerson !== wasPerson) {
+    simpleCommand(isPerson ? nf.control.Command.COMMAND_ENABLE_PERSON_LOCATOR
+                           : nf.control.Command.COMMAND_DISABLE_PERSON_LOCATOR);
+  }
+
     // Update state
   currentPerspective = mode;
 
@@ -2228,33 +2231,6 @@ function initRunMenu() {
     Command.COMMAND_ENABLE_TORQUE, Command.COMMAND_DISABLE_TORQUE);
   initMenuToggle('action-toggle-tension-reg', 'toggle-tension-reg-indicator',
     Command.COMMAND_ENABLE_TENSION_REG, Command.COMMAND_DISABLE_TENSION_REG);
-
-  // Where the point the gripper orbits under gamepad control comes from: the 'gamepad'
-  // apriltag, or the 'person' the robot's person detector reports. A UI choice, so the
-  // knob follows the click;
-  // the robot only runs its person locator while some UI wants it.
-  const orbitToggle = document.getElementById('action-toggle-orbit-person');
-  const orbitKnob = document.getElementById('toggle-orbit-person-indicator');
-  if (orbitToggle && orbitKnob) {
-    orbitKnob.classList.toggle('status-offline', !orbitPerson);
-    orbitToggle.addEventListener('click', (e) => {
-      // Keep the menu open: the document-level handler closes it on any click.
-      e.stopPropagation();
-      if (orbitToggle.classList.contains('disabled')) return;
-      orbitPerson = !orbitPerson;
-      gamepad.setOrbitSource(orbitPerson ? 'person' : 'gamepad');
-      simpleCommand(orbitPerson ? Command.COMMAND_ENABLE_PERSON_LOCATOR
-                                : Command.COMMAND_DISABLE_PERSON_LOCATOR);
-      orbitKnob.classList.toggle('status-offline', !orbitPerson);
-      const orbitBtn = document.getElementById('btn-person');
-      const orbitLabel = document.getElementById('btn-person-label');
-      if (orbitLabel) orbitLabel.textContent = orbitPerson ? 'Orbit Me' : 'Orbit Tag';
-      if (orbitBtn) orbitBtn.title = orbitPerson
-          ? 'Control orbits you, located by the robot in its anchor cameras.'
-          : 'Control orbits the gamepad tag position in the room.';
-      if (orbitPerson) setPerspective(perspPerson);
-    });
-  }
 
   // View setting like the props toggle below: named positions with no prop of their
   // own (parking spot, drop position, basket fixes...), other than the person.

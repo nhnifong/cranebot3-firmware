@@ -22,11 +22,8 @@ export class GamepadController {
     // State Tracking
     public seatOrbitMode = true;
     private orbitObj: THREE.Object3D | null = null;
-    // Orbit the gripper around a named position (chosen by orbitSource) rather than orbitObj
+    // Orbit the gripper around the person the robot located rather than orbitObj
     private orbitOperator = false;
-    // Which named position the gripper orbits: the 'gamepad' apriltag, or the 'person'
-    // the robot's person detector reports. Falls back to the tag until a person is reported.
-    private orbitSource: 'gamepad' | 'person' = 'gamepad';
     // Named positions the robot has reported, as (x, y) in robot space
     private namedPositions = new Map<string, { x: number, y: number }>();
     private robotPosition: { x: number, y: number } | null = null;
@@ -299,15 +296,11 @@ export class GamepadController {
         this.setSeatOrbitMode(true);
     }
 
-    // Orbit the gripper around the named position setOrbitSource chose
+    // Orbit the gripper around the person the robot's person detector reports
     public setOrbitOperator() {
         this.orbitObj = null;
         this.orbitOperator = true;
         this.setSeatOrbitMode(true);
-    }
-
-    public setOrbitSource(source: 'gamepad' | 'person') {
-        this.orbitSource = source;
     }
 
     public setNamedPosition(name: string, position: nf.common.IVec3 | null) {
@@ -321,7 +314,8 @@ export class GamepadController {
     // The orbit center in the x,y plane of robot space, or null if there is none yet
     private orbitPoint(): { x: number, y: number } | null {
         if (this.orbitOperator) {
-            return this.namedPositions.get(this.orbitSource) ?? this.namedPositions.get('gamepad') ?? null;
+            // the 'gamepad' apriltag stands in until a person is reported
+            return this.namedPositions.get('person') ?? this.namedPositions.get('gamepad') ?? null;
         }
         if (this.orbitObj) {
             const p = new THREE.Vector3();

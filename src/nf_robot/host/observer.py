@@ -555,7 +555,7 @@ class AsyncObserver:
         # first use.
         self.servo = VisualServo(self)
         # Publishes 'person', the person holding the gamepad as seen from the anchor
-        # cameras, which the UI can orbit around instead of the gamepad tag.
+        # cameras, which the UI can orbit around.
         self.person_locator = PersonLocator(self)
         self.perception_task = None
         self.webui_server = None

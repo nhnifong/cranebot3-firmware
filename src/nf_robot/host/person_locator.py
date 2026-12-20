@@ -1,7 +1,6 @@
-"""Locating the operator in the anchor cameras, as an alternative to the 'gamepad' tag.
+"""Locating the operator in the anchor cameras.
 
-The UI can orbit its controls around either the gamepad tag or the named position
-'person' published here. The people model (ml/people), a head on the DINOv2 backbone the
+The UI can orbit its controls around the named position 'person' published here. The people model (ml/people), a head on the DINOv2 backbone the
 other models share, runs on every anchor camera about twice a second. For each person it
 predicts the floor point under their feet, as an image point cast to the floor, and the
 chance that they are the operator holding the gamepad. A person seen by several cameras is
