@@ -5262,6 +5262,15 @@ class AsyncObserver:
             return None
 
         before = self.config.gripper.frame_room_spin
+        debug = {
+            'started': time.time(),
+            'frame_room_spin_before': before,
+            'laser_at_start': laser,
+            'start': start, 'center': center, 'radius_m': RADIUS_M, 'speed_mps': SPEED_MPS,
+            'ramp_s': RAMP_S, 'min_confidence': MIN_CONFIDENCE, 'min_move_m': MIN_MOVE_M,
+            'min_pairs': MIN_PAIRS, 'intrinsics': self.gripper_camera_intrinsics(),
+            'loops': [], 'outcome': None,
+        }
         try:
             self.set_swing_cancellation(False)
             # fully open is fully retracted, out of the camera's view
@@ -5270,9 +5279,13 @@ class AsyncObserver:
 
             loop_errors = []
             for turn in (1, -1):
+                loop_debug = {'turn': turn, 'frames': [], 'capture_timeouts': 0, 'pairs': []}
+                debug['loops'].append(loop_debug)
                 track, pairs = await self._fly_spin_circle(start, center, RADIUS_M, turn,
-                                                           SPEED_MPS, RAMP_S)
-                errors = self._spin_errors(track, pairs, MIN_CONFIDENCE, MIN_MOVE_M)
+                                                           SPEED_MPS, RAMP_S, debug=loop_debug)
+                loop_debug['track'] = track
+                errors = self._spin_errors(track, pairs, MIN_CONFIDENCE, MIN_MOVE_M,
+                                           report=loop_debug['pairs'])
                 if len(errors) < MIN_PAIRS:
                     raise RuntimeError(f'only {len(errors)} usable frame pairs going round '
                                        f'{"counterclockwise" if turn > 0 else "clockwise"}; '
@@ -5280,6 +5293,7 @@ class AsyncObserver:
                 consensus, _ = mean_heading_error(errors)
                 kept = [e for e in errors if abs(wrap_angle(e - consensus)) < OUTLIER_RAD]
                 mean, spread = mean_heading_error(kept)
+                loop_debug.update(consensus=consensus, kept=len(kept), mean=mean, spread=spread)
                 logger.info(f'Spin recovery, {"counterclockwise" if turn > 0 else "clockwise"}: '
                             f'error {np.degrees(mean):+.1f} deg from {len(kept)} of '
                             f'{len(errors)} frame pairs, within {np.degrees(spread):.1f} deg')
@@ -5292,13 +5306,23 @@ class AsyncObserver:
                 raise RuntimeError(f'the two loops disagree by {np.degrees(disagreement):.0f} '
                                    f'degrees, so neither can be trusted')
             correction, _ = mean_heading_error(loop_errors)
+            debug['outcome'] = f'correction {np.degrees(correction):+.2f} deg'
         except RuntimeError as e:
+            debug['outcome'] = f'failed: {e}'
             logger.warning(f'Spin recovery failed: {e}')
             self.send_ui(pop_message=telemetry.Popup(message=f'Spin recovery failed: {e}'))
             return None
+        except BaseException as e:
+            debug['outcome'] = f'raised: {e!r}'
+            raise
         finally:
             await self.move_direction_speed(np.zeros(3), 0, key=SPIN_VELOCITY_KEY)
             self.slow_stop_all_spools()
+            try:
+                path = await asyncio.to_thread(self._write_spin_debug, debug)
+                logger.info(f'Spin recovery debug written to {path}')
+            except Exception:
+                logger.exception('Could not write spin recovery debug')
 
         self.config.gripper.frame_room_spin = wrap_angle(before + correction)
         save_config(self.config, self.config_path)
@@ -5318,13 +5342,16 @@ class AsyncObserver:
                     + 'Running this again should find almost nothing left to correct.'))
         return correction
 
-    async def _fly_spin_circle(self, start, center, radius, turn, speed, ramp):
+    async def _fly_spin_circle(self, start, center, radius, turn, speed, ramp, debug=None):
         """Fly once round a horizontal circle through start, easing in and out, while pairing
         up gripper frames. turn is 1 for counterclockwise, -1 for clockwise.
 
         Returns (track, pairs): track is (time, gantry position) every control step, and
         pairs is (earlier capture time, later capture time, dx, dy, confidence, inliers,
         laser range) for consecutive frames, the slide measured by image_shift.
+
+        debug, a dict, collects every frame as (capture time, host time, RGB frame) under
+        'frames' and counts capture timeouts under 'capture_timeouts'.
         """
         LOOP_S = 0.1
         FRAME_GAP_S = 0.4              # enough travel between frames for a measurable slide
@@ -5334,11 +5361,21 @@ class AsyncObserver:
 
         async def pair_frames():
             last_ts, last_gray = await self.gripper_capture(timeout=2.0)
+            if debug is not None:
+                if last_gray is None:
+                    debug['capture_timeouts'] += 1
+                else:
+                    debug['frames'].append((last_ts, time.time(), last_gray))
             if last_gray is not None:
                 last_gray = cv2.cvtColor(last_gray, cv2.COLOR_RGB2GRAY)
             while True:
                 await asyncio.sleep(FRAME_GAP_S)
                 ts, frame = await self.gripper_capture(after=last_ts or 0, timeout=2.0)
+                if debug is not None:
+                    if frame is None:
+                        debug['capture_timeouts'] += 1
+                    else:
+                        debug['frames'].append((ts, time.time(), frame))
                 if frame is None:
                     continue
                 gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
@@ -5377,10 +5414,13 @@ class AsyncObserver:
             await self.move_direction_speed(np.zeros(3), 0, key=SPIN_VELOCITY_KEY)
         return track, pairs
 
-    def _spin_errors(self, track, pairs, min_confidence, min_move_m):
+    def _spin_errors(self, track, pairs, min_confidence, min_move_m, report=None):
         """The heading error of each usable frame pair: the counterclockwise angle from the
         gantry's actual motion between the two captures to the motion the floor's slide
-        implies, turned into the room frame with frame_room_spin as it stands."""
+        implies, turned into the room frame with frame_room_spin as it stands.
+
+        report, a list, gets a dict per pair saying what was measured and why it was
+        dropped, if it was."""
         if len(track) < 2:
             return []
         times = np.array([t for t, _ in track])
@@ -5392,19 +5432,89 @@ class AsyncObserver:
         intrinsics = self.gripper_camera_intrinsics()
         errors = []
         for t_a, t_b, dx, dy, confidence, inliers, laser in pairs:
-            if confidence < min_confidence or laser is None:
+            entry = {'t_a': t_a, 't_b': t_b, 'dx': dx, 'dy': dy, 'confidence': confidence,
+                     'inliers': inliers, 'laser': laser, 'dropped': None}
+            if report is not None:
+                report.append(entry)
+            if confidence < min_confidence:
+                entry['dropped'] = 'low confidence'
+                continue
+            if laser is None:
+                entry['dropped'] = 'no laser'
                 continue
             if t_a < times[0] or t_b > times[-1]:
+                entry['dropped'] = 'outside track'
                 continue
             moved = (position_at(t_b) - position_at(t_a))[:2]
+            entry['moved'] = moved
             if np.linalg.norm(moved) < min_move_m:
+                entry['dropped'] = 'moved too little'
                 continue
             # a camera that moves by t sees the scene slide by -f*t/depth
             camera_move = np.array([-dx * laser / intrinsics[0][0],
                                     -dy * laser / intrinsics[1][1], 0.0])
             implied = self.gripper_camera_to_room(camera_move, timestamp=t_b)[:2]
+            entry['implied'] = implied
+            entry['error_deg'] = np.degrees(heading_error(moved, implied))
             errors.append(heading_error(moved, implied))
         return errors
+
+    def _write_spin_debug(self, debug, keep=5):
+        """Write what recover_spin saw to a fresh folder beside the config: summary.json,
+        and the frames as jpgs named loop_index_capturetime. Keeps the newest `keep` runs.
+        Returns the folder."""
+        root = Path(self.config_path).resolve().parent / 'spin_recovery_debug'
+        folder = root / time.strftime('%Y%m%d-%H%M%S', time.localtime(debug['started']))
+        folder.mkdir(parents=True, exist_ok=True)
+        orb = cv2.ORB_create(nfeatures=1500)
+
+        def plain(v):
+            if isinstance(v, dict):
+                return {k: plain(x) for k, x in v.items()}
+            if isinstance(v, (list, tuple)):
+                return [plain(x) for x in v]
+            if isinstance(v, np.ndarray):
+                return v.tolist()
+            if isinstance(v, np.generic):
+                return v.item()
+            return v
+
+        summary = {k: v for k, v in debug.items() if k != 'loops'}
+        summary['loops'] = []
+        for i, loop in enumerate(debug['loops']):
+            frames = []
+            for j, (ts, host_ts, rgb) in enumerate(loop['frames']):
+                name = f'{i}_{j:03d}_{ts:.3f}.jpg'
+                cv2.imwrite(str(folder / name), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                            [cv2.IMWRITE_JPEG_QUALITY, 92])
+                gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                frames.append({'file': name, 'capture_ts': ts, 'host_ts': host_ts,
+                               'shape': list(rgb.shape), 'keypoints': len(orb.detect(gray, None)),
+                               'mean_brightness': float(gray.mean()),
+                               'contrast': float(gray.std()),
+                               'sharpness': float(cv2.Laplacian(gray, cv2.CV_64F).var())})
+            track = loop.get('track') or []
+            pairs = loop['pairs']
+            dropped = defaultdict(int)
+            for p in pairs:
+                dropped[p['dropped'] or 'used'] += 1
+            summary['loops'].append(plain({
+                **{k: v for k, v in loop.items() if k not in ('frames', 'track', 'pairs')},
+                'track_span': [track[0][0], track[-1][0]] if track else None,
+                'pair_counts': dict(dropped),
+                'frames': frames,
+                'pairs': pairs,
+                'track': [[t, *p] for t, p in track],
+            }))
+        with open(folder / 'summary.json', 'w') as f:
+            json.dump(plain(summary), f, indent=1, default=str)
+
+        runs = sorted(d for d in root.iterdir() if d.is_dir())
+        for old in runs[:-keep]:
+            for item in old.iterdir():
+                item.unlink()
+            old.rmdir()
+        return folder
 
     def record_drop_position(self):
         """Save where the gantry is standing now as the place to drop things, and route there.
