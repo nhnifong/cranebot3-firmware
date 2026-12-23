@@ -363,6 +363,26 @@ def measure_pendulum(samples):
     return freq, length_for_frequency(freq)
 
 
+def swing_shape(samples, freq):
+    """(angle of the swing's major axis in the gyro's x-y plane in radians, minor / major
+    amplitude ratio) of the swing at `freq` in raw gyro samples, or None without enough of
+    them.
+
+    A swing along one of the pendulum's own axes stays a line, ratio near 0. Released off
+    those axes on a pendulum with two frequencies, it opens into an ellipse and back as the
+    two beat, so a ratio well above 0 says the swing was not along an axis of its own, or
+    that it turned while recording.
+    """
+    samples = np.asarray(samples, dtype=float)
+    if samples.ndim != 2 or samples.shape[0] < 2 or samples[-1, 0] - samples[0, 0] < MIN_RECORD_S:
+        return None
+    _, signal = _resample(samples)
+    filtered = _bandpass(signal, freq)
+    evals, evecs = np.linalg.eigh(np.cov(filtered))
+    major = evecs[:, 1]
+    return float(np.arctan2(major[1], major[0])), float(np.sqrt(max(evals[0], 0.0) / evals[1]))
+
+
 # A measured length further than this from every pole did not come from one of them, so no
 # pole is named rather than the least-wrong one taken. It also refuses the midpoint between
 # the two the poles are furthest apart at, which sits 65 mm from each.
@@ -381,10 +401,12 @@ def nearest_pole_type(length):
 
     UNSPECIFIED is left out. It is not a pole, only what a config predating the field
     reports, and it carries the ABS500 geometry that config_loader backfills it to.
+    CARBON270_SLANT is left out too: it is the CARBON270 pole under a different marker, which
+    a swing cannot see. The marker's own tag identifies it, in calibration.
     """
     candidates = [(pole_type, geometry.swing_length)
                   for pole_type, geometry in model_constants.POLE_GEOMETRY.items()
-                  if pole_type != common.PoleType.UNSPECIFIED]
+                  if pole_type not in (common.PoleType.UNSPECIFIED, common.PoleType.CARBON270_SLANT)]
     pole_type, swing_length = min(candidates, key=lambda c: abs(c[1] - length))
     mismatch = abs(swing_length - length)
     return (pole_type if mismatch <= POLE_MATCH_TOLERANCE_M else None), mismatch

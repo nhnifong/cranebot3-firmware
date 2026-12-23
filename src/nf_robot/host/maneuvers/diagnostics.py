@@ -11,6 +11,8 @@ from scipy.spatial.transform import Rotation
 
 import nf_robot.common.definitions as model_constants
 from nf_robot.generated.nf import common, control
+from nf_robot.host import swing
+from nf_robot.host.tension_height import slant_bar_yaw
 from nf_robot.host.maneuver import (ROUTE_POINT_TAG_NAMES, Maneuver, command,
                                     prefer_swing_cancellation, verb)
 
@@ -395,3 +397,141 @@ class Diagnostics(Maneuver):
 
         self.finish(f'{stops} stops written')
         self.notify(f'Stretch test finished: {stops} stops written to {path}')
+
+    @verb('barswing', motion=True)
+    async def bar_swing_task(self, decay_s='20', repeats='1'):
+        """
+        Measure the gripper's swing frequency and effective pendulum length separately for a
+        swing along the slanted marker's hang bar and a swing across it. Triggered by the
+        debug command "barswing [decay_s] [repeats]". This is a motion task: run it hanging
+        clear, with room to swing, ideally somewhere other than right under a wall.
+
+        The bar clips the lines at two points 110 mm apart, where the old marker's cross met
+        them at one, so the two swings may not ring at the same frequency: across the bar it
+        rocks about the line between its ends, and along it one end has to rise and the other
+        fall against the lines. Each direction is pumped at the configured pendulum's
+        frequency, like polecal does, then left to decay freely while the raw gyro is
+        recorded; the frequency comes from that record. Swing cancellation is off while
+        pumping and recording, and on (if it was on) to settle between swings. Every other
+        stabilizer is off throughout: see AsyncObserver.suspend_stabilizers.
+
+        The bar's heading comes from tension_height.slant_bar_yaw at the gantry's position, so
+        each swing is only as well aligned as that model; the reported ellipse ratio says how
+        clean each swing stayed (near 0 is a line). With repeats above 1 the pair is measured
+        that many times, alternating, to show how repeatable the numbers are.
+
+        Logs every result, shows the summary in a popup, and writes it all as JSON to
+        bar_swing/<time>.json under the output root.
+        """
+        PUMP_CYCLES = 3
+        PUMP_SPEED_MPS = 0.05
+        SETTLE_CANCELLING_S = 10.0   # for swing cancellation to stop the last swing
+        SETTLE_PASSIVE_S = 25.0      # for it to die down on its own when cancellation is off
+        ob = self.ob
+        try:
+            decay_s, repeats = float(decay_s), int(repeats)
+        except ValueError:
+            self.notify('usage: barswing [decay_s] [repeats]')
+            return
+        gc = ob.gripper_client
+        if gc is None:
+            self.notify('Bar swing measurement needs a connected gripper.')
+            return
+        bar_radius = ob.pole_geometry.bar_radius
+        if bar_radius is None:
+            self.notify('Bar swing measurement is for the slanted marker, and this robot is '
+                        f'recorded as having {ob.config.gripper.pole_type.name}.')
+            return
+
+        position = ob.gantry_position()
+        yaw = slant_bar_yaw(ob.anchor_points(), position, bar_radius)[0]
+        along = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+        across = np.array([-math.sin(yaw), math.cos(yaw), 0.0])
+        configured = ob.pendulum.length
+        logger.info(f'Bar swing: gantry at {np.round(position, 3).tolist()}, bar heading '
+                    f'{math.degrees(yaw):.1f} deg, configured length {configured:.4f} m')
+
+        plan = [('along', along), ('across', across)] * repeats
+        results = []
+        was_cancelling = ob.set_swing_cancellation(False)
+
+        async def settle():
+            if was_cancelling:
+                ob.set_swing_cancellation(True)
+                await asyncio.sleep(SETTLE_CANCELLING_S)
+                ob.set_swing_cancellation(False)
+            else:
+                await asyncio.sleep(SETTLE_PASSIVE_S)
+
+        try:
+            # nothing but the pump may shape the swing: see suspend_stabilizers
+            with ob.suspend_stabilizers():
+                for i, (axis, direction) in enumerate(plan):
+                    pct = 100.0 * i / len(plan)
+                    self.progress(pct, f'Letting the swing settle before {axis} ({i + 1}/{len(plan)})')
+                    await settle()
+                    self.progress(pct, f'Swinging {axis} the bar ({i + 1}/{len(plan)})')
+                    try:
+                        for _ in range(PUMP_CYCLES):
+                            await ob.move_direction_speed(direction, PUMP_SPEED_MPS, downward_bias=0,
+                                                          key=self.velocity_key())
+                            await asyncio.sleep(ob.pendulum.half_period)
+                            await ob.move_direction_speed(-direction, PUMP_SPEED_MPS, downward_bias=0,
+                                                          key=self.velocity_key())
+                            await asyncio.sleep(ob.pendulum.half_period)
+                    finally:
+                        await ob.move_direction_speed(np.zeros(3), 0, key=self.velocity_key())
+                        ob.slow_stop_all_spools()
+                    # recording starts after the pump, so the record holds only the free swing
+                    self.progress(pct, f'Recording the {axis} swing for {decay_s:.0f}s ({i + 1}/{len(plan)})')
+                    await gc.record_raw_gyro(True)
+                    try:
+                        await asyncio.sleep(decay_s)
+                    finally:
+                        await gc.record_raw_gyro(False)
+                    # the last samples are still in flight when recording stops
+                    await asyncio.sleep(0.5)
+                    samples = gc.collect_raw_gyro()
+                    freq, length = swing.measure_pendulum(samples)
+                    shape = swing.swing_shape(samples, freq) if freq else None
+                    result = {'axis': axis, 'samples': int(len(samples)), 'freq_hz': freq,
+                              'length_m': length, 'wrist_deg': ob.wrist_angle(),
+                              'gyro_major_axis_deg': math.degrees(shape[0]) if shape else None,
+                              'ellipse_ratio': shape[1] if shape else None}
+                    results.append(result)
+                    if freq is None:
+                        logger.warning(f'Bar swing {axis}: no swing found in {len(samples)} gyro samples')
+                    else:
+                        logger.info(f'Bar swing {axis}: {freq:.4f} Hz, effective length {length:.4f} m '
+                                    f'({(length - configured) * 1000:+.0f} mm from configured), '
+                                    f'ellipse ratio {result["ellipse_ratio"]:.2f}')
+        finally:
+            ob.slow_stop_all_spools()
+            ob.set_swing_cancellation(was_cancelling)
+
+        def mean_length(axis):
+            lengths = [r['length_m'] for r in results if r['axis'] == axis and r['length_m']]
+            return (float(np.mean(lengths)), float(np.std(lengths)), len(lengths)) if lengths else None
+
+        summary = {'along': mean_length('along'), 'across': mean_length('across')}
+        path = self.output_dir('bar_swing') / f'{time.strftime("%Y%m%d-%H%M%S")}.json'
+        with open(path, 'w') as f:
+            json.dump({'time': time.time(), 'gantry_position': position.tolist(),
+                       'bar_yaw_deg': math.degrees(yaw), 'configured_length_m': configured,
+                       'pole_type': ob.config.gripper.pole_type.name, 'decay_s': decay_s,
+                       'results': results, 'summary': summary}, f, indent=2)
+
+        lines = []
+        for axis in ('along', 'across'):
+            m = summary[axis]
+            lines.append(f'{axis} the bar: ' + ('no swing found' if m is None else
+                         f'{m[0]:.3f} m' + (f' (sd {m[1] * 1000:.0f} mm over {m[2]})' if m[2] > 1 else '')))
+        if summary['along'] and summary['across']:
+            a, c = summary['along'][0], summary['across'][0]
+            lines.append(f'along / across = {a / c:.3f} ({(a - c) / ((a + c) / 2) * 100:+.1f}% split)')
+        message = 'Bar swing: ' + '; '.join(lines) + f'. Configured {configured:.3f} m. Saved to {path}'
+        logger.info(message)
+        self.finish('Bar swing measured')
+        self.notify(message)
+        return summary
+

@@ -118,6 +118,19 @@ HEIGHT_HOLD_VELOCITY_KEY = 'ob:heighthold'
 # toward it, but only while the cameras have seen the gantry recently: away from them the
 # estimate's height comes from the line lengths, which do not see this drift.
 HEIGHT_HOLD_PERIOD_S = 0.1
+# Marker yaw hold ('yawhold on|off', on by default). The slanted marker's hang bar turns with
+# the lines as the gantry crosses the room (tension_height.slant_bar_yaw), turning the gripper
+# with it. The hold keeps the gripper at the heading it was last left at by turning the wrist
+# the other way, standing aside whenever anything else turns the wrist.
+MARKER_YAW_HOLD_PERIOD_S = 0.1
+# (deg) wrist error left alone, so the servo is not chased about over nothing
+MARKER_YAW_HOLD_DEADBAND_DEG = 1.0
+# (s) after another wrist command before the hold takes up the heading it left the gripper at
+MARKER_YAW_HOLD_QUIET_S = 0.5
+# (deg) wrist movement per period under which the wrist counts as at rest, and how many such
+# periods in a row it takes to read the heading to hold
+MARKER_YAW_HOLD_STEADY_DEG = 0.3
+MARKER_YAW_HOLD_STEADY_PERIODS = 3
 # (1/s) correction speed per meter of height error
 HEIGHT_HOLD_GAIN = 0.5
 # (m/s) the most the correction adds, so coming back into view after a long blind stretch
@@ -188,7 +201,7 @@ BUILTIN_VERBS = frozenset({
     'swinglatencycal', 'polecal', 'reset_wrist', 'spind', 'sync_timezone', 'pull_logs', 'fan',
     'untwist', 'setvar', 'savevar', 'spoollog', 'holdtension', 'tensionreg', 'findorigin', 'centerorigin',
     'servograsp', 'servowatch', 'servocenter', 'servoloop', 'heighthold', 'accellimit', 'inputshaping',
-    'accelsink',
+    'accelsink', 'yawhold',
     'grab-profile',
     'feedback', 'zones',
 })
@@ -410,6 +423,16 @@ class TelemetryLogHandler(logging.Handler):
             self.handleError(record)
 
 
+def _suspends_marker_yaw_hold(method):
+    """Run an AsyncObserver coroutine method with the marker yaw hold kept off the wrist:
+    for calibration steps that put the wrist where they want it and measure from there."""
+    @wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        with self.suspend_marker_yaw_hold():
+            return await method(self, *args, **kwargs)
+    return wrapper
+
+
 class AsyncObserver:
     """
     Manager of multiple tasks running clients connected to each robot component
@@ -590,6 +613,9 @@ class AsyncObserver:
         self._telem_log_handler: TelemetryLogHandler | None = None
         self.swing_cancellation_task = None
         self.height_hold_task = None
+        # see run_marker_yaw_hold
+        self.marker_yaw_hold_enabled = True
+        self._marker_yaw_hold_suspensions = 0
         # the gantry velocity move_direction_speed last sent apart from the height hold's own
         # correction, after the speed limit and work area: what the gantry is being driven at
         self.drive_velocity = np.zeros(3)
@@ -600,6 +626,7 @@ class AsyncObserver:
         self._accel_caught_up = True
         # while above zero, input shaping is off whatever the config says. See suspend_input_shaping.
         self._shaping_suspended = 0
+        self._stabilizers_suspended = 0  # see suspend_stabilizers
         # [(monotonic time, lateral velocity)] the shaper's input, each held until the next.
         # The first entry is always at least one shaper length old.
         self._shape_history = [(-np.inf, np.zeros(2))]
@@ -1201,7 +1228,10 @@ class AsyncObserver:
 
     @property
     def gantry_accel_limit(self):
-        """Lateral gantry acceleration limit in m/s^2 from the config, None when off."""
+        """Lateral gantry acceleration limit in m/s^2 from the config, None when off or
+        suspended."""
+        if self._stabilizers_suspended:
+            return None
         return self.config.gantry_accel_limit or None
 
     @property
@@ -1214,7 +1244,9 @@ class AsyncObserver:
 
     @property
     def accel_sink_gain(self):
-        """Accel sink gain in seconds from the config, None when off."""
+        """Accel sink gain in seconds from the config, None when off or suspended."""
+        if self._stabilizers_suspended:
+            return None
         return self.config.accel_sink_gain or None
 
     @contextlib.contextmanager
@@ -1229,6 +1261,20 @@ class AsyncObserver:
         finally:
             self._shaping_suspended -= 1
             self._reset_shaper(self._accel_limited_vel)
+
+    @contextlib.contextmanager
+    def suspend_stabilizers(self):
+        """Turn off everything that smooths or corrects the gantry's motion on its own, for a
+        measurement of how the gripper swings when driven: input shaping, the acceleration
+        limit, the acceleration sink and the marker yaw hold. Swing cancellation is left to the
+        caller, which usually wants it off while measuring and on to settle in between. The
+        height hold already stands aside for any motion task."""
+        self._stabilizers_suspended += 1
+        try:
+            with self.suspend_input_shaping(), self.suspend_marker_yaw_hold():
+                yield
+        finally:
+            self._stabilizers_suspended -= 1
 
     async def set_gantry_accel_limit(self, limit):
         """Limit gantry acceleration to limit m/s^2, or stop limiting it if None. Saved."""
@@ -1365,6 +1411,79 @@ class AsyncObserver:
         laser = self.laser_range()
         return laser is not None and laser < HEIGHT_HOLD_MIN_RANGE_M
 
+    @contextlib.contextmanager
+    def suspend_marker_yaw_hold(self):
+        """Keep the marker yaw hold off the wrist for the duration, for work that sets the
+        wrist where it wants it and measures from there."""
+        self._marker_yaw_hold_suspensions += 1
+        try:
+            yield
+        finally:
+            self._marker_yaw_hold_suspensions -= 1
+
+    def _marker_yaw_hold_active(self):
+        """Whether the marker yaw hold should be steering the wrist at all right now."""
+        client = self.gripper_client
+        return (self.marker_yaw_hold_enabled
+                and self._marker_yaw_hold_suspensions == 0
+                and not self._gantry_parked()
+                and self.pole_geometry.bar_radius is not None
+                and client is not None and client.connected
+                and not client.calibrating_room_spin
+                and self.config.gripper.frame_room_spin is not None
+                and self.pe.marker_yaw is not None)
+
+    async def run_marker_yaw_hold(self):
+        """Task which keeps the gripper at a constant room heading on the slanted marker,
+        turning the wrist against the hang bar's yaw. See MARKER_YAW_HOLD_PERIOD_S.
+
+        The heading held is wherever the gripper was left: once nothing else has turned the
+        wrist for MARKER_YAW_HOLD_QUIET_S and it has come to rest, get_spin is read and held.
+        get_spin already takes the bar's yaw into account, so the wrist angle that holds it
+        follows from unrolled_wrist_angle_for_spin as the gantry moves. Any other wrist
+        command drops the held heading, and the hold takes up the new one once that command
+        is done with the wrist. Does nothing on markers that do not turn.
+        """
+        held = None          # the room heading being held, or None while there is none
+        seen_command = None  # the client's last_wrist_command_t when held was taken
+        last_wrist = None
+        steady = 0
+        sent = None
+        while self.run_command_loop:
+            await asyncio.sleep(MARKER_YAW_HOLD_PERIOD_S)
+            try:
+                if not self._marker_yaw_hold_active():
+                    held = None
+                    continue
+                client = self.gripper_client
+                wrist = float(self.datastore.winch_line_record.getLast()[1])
+                steady = steady + 1 if last_wrist is not None and abs(wrist - last_wrist) < MARKER_YAW_HOLD_STEADY_DEG else 0
+                last_wrist = wrist
+                now = time.monotonic()
+                if held is not None and client.last_wrist_command_t != seen_command:
+                    # something else is turning the wrist; let it, and hold where it leaves it
+                    held = None
+                if held is None:
+                    if (now - client.last_wrist_command_t < MARKER_YAW_HOLD_QUIET_S
+                            or now < client.wrist_busy_until
+                            or steady < MARKER_YAW_HOLD_STEADY_PERIODS):
+                        continue
+                    held = client.get_spin()
+                    seen_command = client.last_wrist_command_t
+                    sent = None
+                    logger.debug(f'Marker yaw hold: holding heading {np.degrees(held):.1f} deg')
+                    continue
+                target = clamp(client.unrolled_wrist_angle_for_spin(held), 0, 1080)
+                if abs(target - wrist) > MARKER_YAW_HOLD_DEADBAND_DEG and (
+                        sent is None or abs(target - sent) > MARKER_YAW_HOLD_DEADBAND_DEG / 4):
+                    await client.send_commands({'set_wrist_angle': target}, wrist_hold=True)
+                    sent = target
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception('Marker yaw hold failed a step')
+                held = None
+
     async def run_height_hold(self):
         """Task which holds the gantry at the height it was driven to. See HEIGHT_HOLD_PERIOD_S.
 
@@ -1419,8 +1538,9 @@ class AsyncObserver:
         the pendulum's resonant frequency.
         """
         direction = np.asarray(direction, dtype=float)
-        # shaping would cancel the very swing this is pumping up
-        with self.suspend_input_shaping():
+        # shaping would cancel the very swing this is pumping up, and the other stabilizers
+        # would reshape it
+        with self.suspend_stabilizers():
             try:
                 for _ in range(cycles):
                     await self.move_direction_speed(direction, speed, downward_bias=0)
@@ -1550,6 +1670,9 @@ class AsyncObserver:
             return None
 
         was = self.config.gripper.pole_type
+        if pole_type == common.PoleType.CARBON270 and was == common.PoleType.CARBON270_SLANT:
+            # the same pole; which marker it carries came from the marker's tag
+            pole_type = was
         logger.info(f'Pole identification: {freq:.3f} Hz, effective length {length:.3f} m, '
                     f'nearest pole {pole_type.name} ({mismatch * 1000:.0f} mm off)')
         if pole_type != was:
@@ -1702,8 +1825,9 @@ class AsyncObserver:
         return self.pendulum.trial_residual(ts, amps, aborted), aborted
 
     async def calibrate_swing_latency(self, progress_range=None, progress_name='Calibration'):
-        """Tune config.swing_latency, with input shaping off throughout. See _tune_swing_latency."""
-        with self.suspend_input_shaping():
+        """Tune config.swing_latency, with input shaping and the other stabilizers off
+        throughout (see suspend_stabilizers). See _tune_swing_latency."""
+        with self.suspend_stabilizers():
             return await self._tune_swing_latency(progress_range, progress_name)
 
     async def _tune_swing_latency(self, progress_range=None, progress_name='Calibration'):
@@ -2001,6 +2125,14 @@ class AsyncObserver:
                 logger.info(f'set tension target on line {line_no} to {value}')
             else:
                 logger.warning(f'invalid holdtension command, expected "holdtension LINE VALUE|off": {item.action}')
+        if item.action.startswith('yawhold'):
+            # 'yawhold on|off' lets the wrist cancel the slanted marker's yaw, or stops it
+            parts = item.action.split()
+            if len(parts) == 2 and parts[1] in ('on', 'off'):
+                self.marker_yaw_hold_enabled = parts[1] == 'on'
+                logger.info(f'Marker yaw hold {parts[1]}')
+            else:
+                logger.warning(f'invalid yawhold command, expected "yawhold on|off": {item.action}')
         if item.action.startswith('heighthold'):
             # 'heighthold on|off' starts or stops the camera based height hold
             parts = item.action.split()
@@ -3201,6 +3333,38 @@ class AsyncObserver:
         return {client.anchor_num: sum(1 for ts, _ in list(client.raw_gant_poses) if ts >= since)
                 for client in self.anchors.values()}
 
+    async def record_gantry_marker(self, since):
+        """Record the pole type the gantry's marker shows, from which tag the anchor cameras saw.
+
+        Only the slanted marker has a tag of its own, so only it settles the pole outright.
+        Seeing the 'gantry' tag on a robot recorded as wearing the slanted marker means the
+        marker was changed back, and CARBON270 is the guess: the swing identification later in
+        calibration tells it from the longer poles. Any other robot seeing 'gantry' is left on
+        the pole it has. Returns the tag that decided it, or None if no gantry tag was seen
+        since `since`.
+        """
+        latest = {}
+        for client in self.anchors.values():
+            for tag, ts in list(getattr(client, 'gantry_tags_seen', {}).items()):
+                if ts >= since:
+                    latest[tag] = max(ts, latest.get(tag, ts))
+        if not latest:
+            return None
+        if len(latest) > 1:
+            logger.warning(f'Anchor cameras saw more than one gantry tag during calibration: '
+                           f'{sorted(latest)}. Going by the most recent.')
+        tag = max(latest, key=latest.get)
+        slant = common.PoleType.CARBON270_SLANT
+        was = self.config.gripper.pole_type
+        if tag == 'slanted_marker' and was != slant:
+            logger.info(f'Gantry carries the slanted marker; pole type {was.name} -> {slant.name}')
+            await self.set_pole_type(slant)
+        elif tag == 'gantry' and was == slant:
+            logger.warning(f'Gantry carries the flat marker, not the slanted one; pole type '
+                           f'{was.name} -> CARBON270 until swing identification says otherwise')
+            await self.set_pole_type(common.PoleType.CARBON270)
+        return tag
+
     async def wait_for_gantry_marker(self, appear_timeout_s=60.0, collect_timeout_s=30.0,
                                      min_dets=6):
         """Ask the operator to bring the gripper's marker tag into view of an anchor camera, and
@@ -3283,6 +3447,7 @@ class AsyncObserver:
             self.slow_stop_all_spools()
 
 
+    @_suspends_marker_yaw_hold
     async def collect_arp_anchor_eyelet_experiment_data(self, anchor_poses, upper_z):
         """
         Perform experiments in which only the eyelet lines are tight and a diamond pattern is observed
@@ -3539,6 +3704,7 @@ class AsyncObserver:
                 positions[name] = np.mean(pts, axis=0)
         return positions
 
+    @_suspends_marker_yaw_hold
     async def collect_gripper_card_observations(self, progress_range=None):
         """Fly the gripper over each calibration card in turn and record, from the gripper
         camera's close-range view, the room vector from the card to the gantry together with the
@@ -4656,6 +4822,7 @@ class AsyncObserver:
         self._flush_calibration_diagnostics()
         logger.info(f'Calibration {pass_name} fitness: cost={fit_info["total_cost"]:.4f}')
 
+    @_suspends_marker_yaw_hold
     async def full_auto_calibration(self):
         """Automatically determine anchor poses and zero angles
         This is a motion task"""
@@ -4780,6 +4947,8 @@ class AsyncObserver:
             raw_obs = await self.snapshot_tag_observations_still()
             if not any(len(b) for b in raw_obs['gantry']):
                 raw_obs = await self.wait_for_gantry_marker()
+            # before anything reads the sightings through gantry_april_inv
+            await self.record_gantry_marker(since=detecting_start)
 
             self.send_ui(operation_progress=telemetry.OperationProgress(
                 percent_complete=1.0,
@@ -5138,6 +5307,7 @@ class AsyncObserver:
         self.set_swing_cancellation(False)
         self._marker_may_be_hidden = False
 
+    @_suspends_marker_yaw_hold
     async def calibrate_spin(self, reset_wrist_first=True):
         """Calibration of the relationship between the wrist and the room frame of reference.
         Must be done over the origin card.
@@ -5191,6 +5361,10 @@ class AsyncObserver:
             euler_rot = Rotation.from_rotvec(origin_card_pose[0][0]).as_euler('zyx')
             logger.info(f'Euler rotation of origin card relative to gripper camera {euler_rot}')
             roomspin = euler_rot[0]
+            # Stored as if the slanted marker's bar sat at its nominal heading, since get_spin
+            # takes off however far it has turned wherever the gantry is. Zero on other markers.
+            # Not wrapped: get_spin's range sets which wrist turn look_towards_vector favors.
+            roomspin = roomspin + client.marker_yaw()
             self.config.gripper.frame_room_spin = roomspin
             self.config.calibrated_status = common.CalibratedStatus.FULLY_CALIBRATED
             save_config(self.config, self.config_path)
@@ -5198,6 +5372,7 @@ class AsyncObserver:
             # left set, the client would go on leaving the room spin out of every heading
             client.calibrating_room_spin = False
 
+    @_suspends_marker_yaw_hold
     async def recover_spin(self, check_swing_cancellation=True):
         """Re-measure frame_room_spin without the origin card. This is a motion task.
 
@@ -5919,6 +6094,7 @@ class AsyncObserver:
         self.gantry_visibility_task = asyncio.create_task(self.monitor_gantry_visibility())
         self.spool_monitor_task = asyncio.create_task(self.monitor_spools())
         self._clear_item_task = asyncio.create_task(self._watch_for_clear_item())
+        self.marker_yaw_hold_task = asyncio.create_task(self.run_marker_yaw_hold())
 
         self.telemetry.start_cloud_link()
 

@@ -36,11 +36,15 @@ MARKER_NAMES = [
     'cal_assist_5',
     'cal_assist_6',
     'cal_assist_7',
-] # next tag id 18
+    'slanted_marker',
+] # next tag id 19
 
 # Calibration uses whichever of these the anchor cameras can see; only origin is required.
 CAL_ASSIST_MARKERS = [f'cal_assist_{i}' for i in range(1, 8)]
 CAL_MARKERS = set(['origin'] + CAL_ASSIST_MARKERS)
+# Tags a gantry marker can carry. Which one this robot's marker has is its pole geometry's
+# gantry_tag; the anchor clients take a sighting of either as the gantry.
+GANTRY_MARKERS = {'gantry', 'slanted_marker'}
 OTHER_MARKERS = set(['gamepad', 'hamper', 'trash', 'toys', 'gamepad_back', 'hamper_back', 'trash_back', 'toys_back'])
 
 # AprilTag images are typically downloaded, not generated in code.
@@ -55,6 +59,8 @@ SPECIAL_SIZES = {
     'origin': CAL_MARKER_SIZE,
     **{name: CAL_MARKER_SIZE for name in CAL_ASSIST_MARKERS},
     'gantry':       0.0915,
+    # assumed the same print as the flat marker's tag; not measured
+    'slanted_marker': 0.0915,
 }
 
 # Scales every marker's assumed physical size, and so scales every distance the cameras

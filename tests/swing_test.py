@@ -258,7 +258,9 @@ class TestNearestPoleType(unittest.TestCase):
 
     def test_every_real_pole_names_itself(self):
         for pole_type, geometry in model_constants.POLE_GEOMETRY.items():
-            if pole_type == common.PoleType.UNSPECIFIED:
+            # the slanted marker hangs from the CARBON270 pole, which is what its swing names;
+            # its tag is what tells it apart
+            if pole_type in (common.PoleType.UNSPECIFIED, common.PoleType.CARBON270_SLANT):
                 continue
             with self.subTest(pole=pole_type.name):
                 named, mismatch = swing.nearest_pole_type(geometry.swing_length)

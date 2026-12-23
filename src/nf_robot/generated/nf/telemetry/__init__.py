@@ -714,6 +714,15 @@ class PositionEstimate(betterproto2.Message):
     when less (the gripper resting on something). Unset when no tension has been reported.
     """
 
+    marker_yaw: "float | None" = betterproto2.field(
+        8, betterproto2.TYPE_FLOAT, optional=True
+    )
+    """
+    Only with the slanted marker: how far its hang bar has turned at this position from the
+    heading it takes in the middle of the room, in radians counterclockwise seen from above.
+    The lines turn it, and everything hanging under it with it.
+    """
+
 
 default_message_pool.register_message(
     "nf.telemetry", "PositionEstimate", PositionEstimate

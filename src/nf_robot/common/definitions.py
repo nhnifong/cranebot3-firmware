@@ -64,6 +64,21 @@ gantry_april = (np.array([pi/2,0,0], dtype=float), np.array([0, -0.065, -0.055],
 # flat marker
 # tag center is 85.1875 mm below the cross where the lines meet, from CAD
 gantry_flat_april = (np.array([pi/2,0,0], dtype=float), np.array([0, -0.007, -0.0851875], dtype=float))
+# Slanted marker: the same tag on both faces of a 14 mm card, under a hang bar that crosses the
+# card at 45 degrees. The card is symmetric under a half turn about the pole, so this one pose
+# serves for whichever face a camera sees, and both give the same gantry origin.
+slant_marker_april = (np.array([pi/2,0,0], dtype=float), np.array([0, -0.007, -0.090], dtype=float))
+
+# position of a carabiner attachment point in the frame of reference of the slant marker of the same side.
+# The two carabiners of a pair sit 9 mm apart in curved channels through the end of the bar; this
+# is the point between them. In the gantry frame it is (-38.8, -38.8, +0.6) mm: on the bar's
+# diagonal, 54.85 mm out from the pole axis.
+slant_marker_attachment = (np.array([0,0,0], dtype=float), np.array([-0.038807, 0.090639, 0.031787], dtype=float))
+# how far each end's attachment point sits from the pole axis, horizontally
+# (the tag frame is turned a quarter turn about x from the gantry frame: tag y is gantry z and
+# tag z is gantry -y. Written out because pose_functions imports this module.)
+_attach = slant_marker_attachment[1]
+slant_bar_radius = float(np.hypot(_attach[0] + slant_marker_april[1][0], -_attach[2] + slant_marker_april[1][1]))
 
 # position in front of a basket marker where objects should be dropped
 basket_offset = (np.array([0,0,0], dtype=float), np.array([0,0,0.20], dtype=float))
@@ -148,6 +163,12 @@ class PoleGeometry(NamedTuple):
     # where the gantry marker sits in the gantry frame, since the two poles carry
     # different markers mounted at different points
     gantry_april: tuple
+    # name of the tag the gantry marker carries, from cv_common.MARKER_NAMES
+    gantry_tag: str = 'gantry'
+    # Lines meet at a point (the cross) when None. Otherwise they clip in two pairs to the ends
+    # of a hang bar this far from the pole axis, lines 0 and 1 at one end and 2 and 3 at the
+    # other, and the bar turns with the lines. See tension_height.slant_bar_yaw.
+    bar_radius: float | None = None
 
 
 POLE_GEOMETRY = {
@@ -157,6 +178,10 @@ POLE_GEOMETRY = {
     common.PoleType.ABS500: PoleGeometry(pole_length_abs500, pole_offset_abs500, gantry_april),
     common.PoleType.CARBON400: PoleGeometry(pole_length_carbon400, pole_offset_carbon400, gantry_flat_april),
     common.PoleType.CARBON270: PoleGeometry(pole_length_carbon270, pole_offset_carbon270, gantry_flat_april),
+    # same pole as CARBON270, so assumed to swing and hang the same: neither length has been
+    # measured with this marker.
+    common.PoleType.CARBON270_SLANT: PoleGeometry(pole_length_carbon270, pole_offset_carbon270, slant_marker_april,
+                                                  gantry_tag='slanted_marker', bar_radius=slant_bar_radius),
 }
 
 

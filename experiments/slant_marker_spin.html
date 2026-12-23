@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Slant marker hang bar spin</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #f4f7f9; color: #1d2a33; display: flex; }
+  #wrap { flex: 1; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+  canvas { background: #fff; border-radius: 6px; box-shadow: 0 1px 4px rgba(0,0,0,.15); cursor: crosshair; }
+  #panel { width: 360px; padding: 16px 18px; background: #fff; border-left: 1px solid #d8e0e6; font-size: 13px; overflow-y: auto; height: 100vh; box-sizing: border-box; }
+  h1 { font-size: 16px; margin: 0 0 8px; }
+  label { display: block; margin: 10px 0 2px; font-weight: 600; }
+  input[type=range] { width: 100%; }
+  .row { display: flex; justify-content: space-between; }
+  table { border-collapse: collapse; width: 100%; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  td, th { padding: 2px 4px; text-align: right; border-bottom: 1px solid #eef2f5; }
+  th:first-child, td:first-child { text-align: left; }
+  .big { font-size: 22px; font-weight: 700; }
+  .note { color: #5a6b77; line-height: 1.4; margin-top: 12px; }
+  .warn { color: #b3261e; font-weight: 600; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="1000" height="720"></canvas></div>
+<div id="panel">
+  <h1>Slant marker: hang bar spin</h1>
+  <div>Move the mouse over the room to move the gantry. Top view.</div>
+
+  <label>Room width (x) <span id="wv"></span> m</label>
+  <input id="w" type="range" min="2" max="9" step="0.1" value="6.0">
+  <label>Room depth (y) <span id="dv"></span> m</label>
+  <input id="d" type="range" min="2" max="9" step="0.1" value="3.5">
+  <label>Anchor / eyelet height <span id="hv"></span> m</label>
+  <input id="h" type="range" min="1.5" max="3.5" step="0.05" value="2.4">
+  <label>Gantry altitude <span id="zv"></span> m</label>
+  <input id="z" type="range" min="0.1" max="2.3" step="0.01" value="1.4">
+  <label>Diagonal preload <span id="pv"></span> N</label>
+  <input id="p" type="range" min="-3" max="3" step="0.05" value="0">
+  <label><input id="field" type="checkbox" checked style="width:auto"> show orientation field</label>
+  <label><input id="mag" type="checkbox" checked style="width:auto"> draw gantry magnified 6x</label>
+
+  <div style="margin-top:14px">Hang bar yaw (left pair's end, from +x)</div>
+  <div class="big" id="theta">–</div>
+  <div id="camview"></div>
+  <div id="status"></div>
+
+  <table id="tt"></table>
+
+  <div class="note">
+    <b>Model.</b> Lines 0 and 1 (anchor 0 direct, eyelet 0) clip to one end of the bar, and lines 2 and 3
+    (anchor 1 direct, eyelet 1) to the other. Each end sits 54.85 mm from the pole axis (from
+    <code>slant_marker_attachment</code>). The bar can only turn about the vertical axis, so it settles
+    where the lines' torque about that axis is zero. Horizontal forces balance, so the right pair pulls
+    equal and opposite to the left pair. The torque is then 2&middot;r&nbsp;&times;&nbsp;F<sub>left</sub>,
+    and the stable yaw points the left end along the horizontal pull of the left pair.
+    <br><br>
+    <b>Tensions</b> come from the same force balance as <code>tension_height.py</code>:
+    &Sigma; T<sub>i</sub> u<sub>i</sub> = W&nbsp;z&#770;, with W = 0.638&nbsp;kg &middot; g.
+    Four lines against three equations leave one free direction: one diagonal pulling against the other.
+    That direction is chosen as the smallest tensions with every line at or above the 0.1&nbsp;N
+    <code>TENSION_FLOOR_N</code>. The preload slider then adds tension along it. Directions use the real
+    attachment points at the current yaw, and the model iterates until the yaw stops changing.
+    <br><br>
+    The "pred." column is <code>predict_tensions()</code> as observer.py runs it, from these tensions but
+    with every line ending at the gantry origin. Its residual is what ignoring the bar geometry costs.
+  </div>
+</div>
+
+<script>
+// ---- constants mirrored from the python ----
+const G = 9.80665;
+const W = 0.638 * G;            // tension_height.HANGING_WEIGHT_N
+const FLOOR = 0.1;              // spool_dm TENSION_FLOOR_N
+const R_ATTACH = Math.hypot(0.038807, 0.038787);   // slant_marker_attachment, in the gantry frame
+const DZ_ATTACH = 0.000639;     // attachment height above the gantry origin
+const INSET = 0.12;             // how far the line exits sit in from each corner
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+let mouse = null;
+
+// ---- small vector helpers ----
+const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const add = (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const scl = (a, s) => [a[0]*s, a[1]*s, a[2]*s];
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const norm = a => Math.sqrt(dot(a, a));
+const unit = a => scl(a, 1 / norm(a));
+
+function room() {
+  const w = +$('w').value, d = +$('d').value, h = +$('h').value;
+  // Order follows AsyncObserver.save_poses_arp: anchor0 direct, eyelet0, anchor1 direct, eyelet1.
+  // As in the room diagram: anchor 0 bottom left with its eyelet top left,
+  // anchor 1 top right with its eyelet bottom right.
+  return { w, d, h, pts: [
+    [INSET, INSET, h],          // 0 anchor 0 direct
+    [INSET, d - INSET, h],      // 1 eyelet 0
+    [w - INSET, d - INSET, h],  // 2 anchor 1 direct
+    [w - INSET, INSET, h],      // 3 eyelet 1
+  ]};
+}
+
+// 3x3 determinant
+const det3 = (a, b, c) => a[0]*(b[1]*c[2]-b[2]*c[1]) - a[1]*(b[0]*c[2]-b[2]*c[0]) + a[2]*(b[0]*c[1]-b[1]*c[0]);
+
+// Tensions for unit directions u[0..3] holding up W, at or above FLOOR, smallest norm, plus preload.
+function solveTensions(u, preload) {
+  // columns of N are u_i (3x4). Null vector by cofactors.
+  const col = i => u[i];
+  let n = [ det3(col(1), col(2), col(3)), -det3(col(0), col(2), col(3)),
+            det3(col(0), col(1), col(3)), -det3(col(0), col(1), col(2)) ];
+  const nn = Math.hypot(...n);
+  n = n.map(v => v / nn);
+  if (n[1] < 0) n = n.map(v => -v);   // positive = eyelet lines (1, 3) pull harder
+  // particular min-norm solution T0 = N^T (N N^T)^-1 w
+  const M = [[0,0,0],[0,0,0],[0,0,0]];
+  for (const ui of u) for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) M[a][b] += ui[a]*ui[b];
+  const wv = [0, 0, W];
+  const D = det3(M[0], M[1], M[2]);
+  const solve = (k) => { const m = M.map(r => r.slice()); for (let a = 0; a < 3; a++) m[a][k] = wv[a]; return det3(m[0], m[1], m[2]) / D; };
+  const lam = [solve(0), solve(1), solve(2)];
+  const T0 = u.map(ui => dot(ui, lam));
+  // feasible interval for t from the floor
+  let lo = -Infinity, hi = Infinity;
+  for (let i = 0; i < 4; i++) {
+    if (Math.abs(n[i]) < 1e-12) { if (T0[i] < FLOOR) { lo = Infinity; } continue; }
+    const t = (FLOOR - T0[i]) / n[i];
+    if (n[i] > 0) lo = Math.max(lo, t); else hi = Math.min(hi, t);
+  }
+  const feasible = lo <= hi;
+  let t = feasible ? Math.min(Math.max(0, lo), hi) : (lo + hi) / 2;
+  t += preload;
+  if (feasible) t = Math.min(Math.max(t, lo), hi);
+  return { T: T0.map((v, i) => v + t * n[i]), feasible, n };
+}
+
+// Full equilibrium at gantry origin c: yaw of the left pair's end, and the tensions.
+function equilibrium(c, R, preload, theta0) {
+  let theta = theta0 ?? Math.atan2(c[1] - R.d/2, c[0] - R.w/2) + Math.PI;
+  let res;
+  for (let it = 0; it < 30; it++) {
+    const e = [Math.cos(theta), Math.sin(theta), 0];
+    const pA = add(c, add(scl(e, R_ATTACH), [0, 0, DZ_ATTACH]));
+    const pB = add(c, add(scl(e, -R_ATTACH), [0, 0, DZ_ATTACH]));
+    const p = [pA, pA, pB, pB];
+    const u = R.pts.map((a, i) => unit(sub(a, p[i])));
+    res = solveTensions(u, preload);
+    const FA = add(scl(u[0], res.T[0]), scl(u[1], res.T[1]));
+    const next = Math.atan2(FA[1], FA[0]);
+    const dth = Math.atan2(Math.sin(next - theta), Math.cos(next - theta));
+    theta = next;
+    if (Math.abs(dth) < 1e-9) break;
+  }
+  return { theta, ...res };
+}
+
+// tension_height.predict_tensions, with every line ending at the gantry origin as observer.py has it
+function predictTensions(pts, T, pos) {
+  const u = pts.map(a => unit(sub(a, pos)));
+  const imb = [0, 0, 0];
+  u.forEach((ui, i) => { for (let k = 0; k < 3; k++) imb[k] += T[i] * ui[k]; });
+  imb[2] -= W;
+  return T.map((t, i) => t - dot(u[i], imb));
+}
+
+// ---- drawing ----
+let view;
+function setView(R) {
+  const pad = 70;
+  const s = Math.min((cv.width - 2*pad) / R.w, (cv.height - 2*pad) / R.d);
+  const ox = (cv.width - s*R.w) / 2, oy = (cv.height - s*R.d) / 2;
+  view = { s, ox, oy, toPx: (x, y) => [ox + x*s, oy + (R.d - y)*s], toM: (px, py) => [(px - ox)/s, R.d - (py - oy)/s] };
+}
+
+const deg = r => ((r * 180 / Math.PI) % 360 + 360) % 360;
+
+function drawBar(cx, cy, theta, len, barW, alpha) {
+  // bar along theta, card at theta+45 deg (its faces' normals at theta+45 and theta+225 deg)
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.globalAlpha = alpha;
+  ctx.rotate(-(theta + Math.PI/4));             // card: a 14 mm x 114 mm strip in plan, along theta+45-90
+  ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#1d2a33'; ctx.lineWidth = 1;
+  const cw = len * 114/116, ct = Math.max(barW*0.9, len*14/116);
+  ctx.fillRect(-ct/2, -cw/2, ct, cw); ctx.strokeRect(-ct/2, -cw/2, ct, cw);
+  ctx.rotate(Math.PI/4);
+  ctx.fillStyle = '#1d2a33';
+  ctx.fillRect(-len/2, -barW/2, len, barW);
+  ctx.restore();
+}
+
+function frame() {
+  const R = room();
+  ['w','d','h','z','p'].forEach(k => $(k+'v').textContent = (+$(k).value).toFixed(2));
+  $('z').max = (R.h - 0.1).toFixed(2);
+  setView(R);
+  const z = Math.min(+$('z').value, R.h - 0.1), pre = +$('p').value;
+  ctx.clearRect(0, 0, cv.width, cv.height);
+
+  // room
+  const [rx0, ry0] = view.toPx(0, R.d);
+  ctx.fillStyle = '#e8f5fb'; ctx.fillRect(rx0, ry0, R.w*view.s, R.d*view.s);
+  ctx.strokeStyle = '#1d2a33'; ctx.lineWidth = 4; ctx.strokeRect(rx0, ry0, R.w*view.s, R.d*view.s);
+  // indirect lines run along the walls from each anchor to its eyelet
+  ctx.setLineDash([6, 6]); ctx.strokeStyle = '#4fb6d8'; ctx.lineWidth = 1.5;
+  for (const [a, b] of [[0, 1], [2, 3]]) {
+    const pa = view.toPx(R.pts[a][0], R.pts[a][1]), pb = view.toPx(R.pts[b][0], R.pts[b][1]);
+    ctx.beginPath(); ctx.moveTo(...pa); ctx.lineTo(...pb); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  // orientation field
+  if ($('field').checked) {
+    const nx = 22, ny = Math.max(4, Math.round(22 * R.d / R.w));
+    for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) {
+      const x = INSET + (R.w - 2*INSET) * (i + 0.5) / nx, y = INSET + (R.d - 2*INSET) * (j + 0.5) / ny;
+      const eq = equilibrium([x, y, z], R, pre);
+      const [px, py] = view.toPx(x, y);
+      drawBar(px, py, eq.theta, 0.6 * Math.min((R.w - 2*INSET)/nx, (R.d - 2*INSET)/ny) * view.s, 2, eq.feasible ? 0.35 : 0.1);
+    }
+  }
+
+  // corners
+  const labels = ['Anchor 0', 'Eyelet 0', 'Anchor 1', 'Eyelet 1'];
+  R.pts.forEach((a, i) => {
+    const [px, py] = view.toPx(a[0], a[1]);
+    ctx.fillStyle = i % 2 ? '#1d2a33' : '#1d2a33';
+    ctx.beginPath(); ctx.arc(px, py, i % 2 ? 7 : 11, 0, 2*Math.PI); ctx.fill();
+    ctx.fillStyle = '#1d2a33'; ctx.font = 'bold 14px system-ui';
+    ctx.textAlign = a[0] < R.w/2 ? 'left' : 'right';
+    ctx.fillText(`${labels[i]}  (line ${i})`, px + (a[0] < R.w/2 ? -10 : 10), py + (a[1] < R.d/2 ? 34 : -22));
+  });
+
+  if (!mouse) { requestAnimationFrame(frame); return; }
+  let [mx, my] = view.toM(...mouse);
+  mx = Math.min(Math.max(mx, INSET + 0.05), R.w - INSET - 0.05);
+  my = Math.min(Math.max(my, INSET + 0.05), R.d - INSET - 0.05);
+  const c = [mx, my, z];
+  const eq = equilibrium(c, R, pre);
+  const [cx, cy] = view.toPx(mx, my);
+  const mag = $('mag').checked ? 6 : 1;
+  const half = R_ATTACH * view.s * mag;
+  const e = [Math.cos(eq.theta), -Math.sin(eq.theta)];  // canvas y is flipped
+  const ends = [[cx + e[0]*half, cy + e[1]*half], [cx - e[0]*half, cy - e[1]*half]];
+
+  // lines to the bar ends
+  R.pts.forEach((a, i) => {
+    const [px, py] = view.toPx(a[0], a[1]);
+    const end = ends[i < 2 ? 0 : 1];
+    ctx.strokeStyle = '#1d2a33'; ctx.lineWidth = 1 + Math.min(eq.T[i], 12) * 0.5;
+    ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(...end); ctx.stroke();
+  });
+  drawBar(cx, cy, eq.theta, 2*half * 58/54.85, Math.max(4, 11/1000 * view.s * mag), 1);
+  // which end is the left pair's
+  ctx.fillStyle = '#e07a1f'; ctx.beginPath(); ctx.arc(...ends[0], 4, 0, 2*Math.PI); ctx.fill();
+  ctx.fillStyle = '#1d2a33'; ctx.beginPath(); ctx.arc(cx, cy, 3, 0, 2*Math.PI); ctx.fill();
+
+  // readout
+  $('theta').textContent = `${deg(eq.theta).toFixed(1)}°`;
+  $('status').innerHTML = eq.feasible ? '' :
+    '<span class="warn">No tension set keeps every line above the floor here: the gantry is outside what the lines can hold.</span>';
+  // how squarely each anchor camera sees a card face (horizontal angle off the face normal)
+  const cams = [0, 2].map(i => {
+    const toCam = Math.atan2(R.pts[i][1] - my, R.pts[i][0] - mx);
+    const offs = [eq.theta + Math.PI/4, eq.theta + 5*Math.PI/4].map(nrm =>
+      Math.abs(Math.atan2(Math.sin(toCam - nrm), Math.cos(toCam - nrm))) * 180 / Math.PI);
+    return Math.min(...offs);
+  });
+  $('camview').innerHTML = `card face seen ${cams[0].toFixed(0)}° off-normal from anchor 0's camera, ${cams[1].toFixed(0)}° from anchor 1's`;
+  const pred = predictTensions(R.pts, eq.T, c);
+  let rows = '<tr><th>line</th><th>T (N)</th><th>pred. (N)</th><th>residual</th></tr>';
+  eq.T.forEach((t, i) => rows += `<tr><td>${i} ${labels[i]}</td><td>${t.toFixed(3)}</td><td>${pred[i].toFixed(3)}</td><td>${(t - pred[i]).toFixed(3)}</td></tr>`);
+  $('tt').innerHTML = rows;
+
+  requestAnimationFrame(frame);
+}
+
+cv.addEventListener('mousemove', ev => { const r = cv.getBoundingClientRect(); mouse = [(ev.clientX - r.left) * cv.width / r.width, (ev.clientY - r.top) * cv.height / r.height]; });
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

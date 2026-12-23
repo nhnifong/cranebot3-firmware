@@ -69,6 +69,10 @@ CAPTURE_RESOLUTION_SIZE = (stream_modes[CAPTURE_STREAM_MODE].width,
                            stream_modes[CAPTURE_STREAM_MODE].height)
 
 
+# (s) the longest a reset_wrist or untwist command keeps the wrist moving on its own
+WRIST_REPOSITION_S = 15.0
+
+
 class ArpeggioGripperClient(ComponentClient):
     def __init__(self, address, port, datastore, ob, pool, stat, pe, local_telemetry):
         super().__init__(address, port, datastore, ob, pool, stat, local_telemetry)
@@ -113,11 +117,33 @@ class ArpeggioGripperClient(ComponentClient):
         self._swing_position_offset = np.zeros(2)
         self._last_future_time = 0
 
+        # When something other than the observer's marker yaw hold last turned the wrist, and
+        # until when a reset or untwist it sent keeps the wrist busy. See send_commands.
+        self.last_wrist_command_t = 0.0
+        self.wrist_busy_until = 0.0
+
         # look_towards_vector's controller
         self.smoothed_error = 0.0
         self.ema_alpha = 0.3
         self.deadband = 0.02  # radians, ~1.1 degrees
         self.p_gain = 2.0
+
+    async def send_commands(self, update, wrist_hold=False):
+        """Send an update to the gripper, noting any wrist command in it.
+
+        The observer's marker yaw hold turns the wrist only while nothing else is, so every
+        other wrist command is timestamped here for it to stand aside for. A zero wrist speed
+        does not count: teleop sends one whenever the stick is centered, and it turns
+        nothing. The hold's own commands pass wrist_hold=True.
+        """
+        if not wrist_hold:
+            turning = ('set_wrist_angle' in update or 'reset_wrist' in update or 'untwist' in update
+                       or update.get('set_wrist_speed', 0) not in (0, None))
+            if turning:
+                self.last_wrist_command_t = time.monotonic()
+            if 'reset_wrist' in update or 'untwist' in update:
+                self.wrist_busy_until = time.monotonic() + WRIST_REPOSITION_S
+        return await super().send_commands(update)
 
     async def handle_update_from_ws(self, update):
         if 'st' in update:
@@ -232,7 +258,8 @@ class ArpeggioGripperClient(ComponentClient):
             raw_vel, self._swing_position_offset, dt)
 
         wrist = self.datastore.winch_line_record.getLast()[1]
-        imu_to_room_z = wrist / 180 * np.pi + self.config.gripper.frame_room_spin - np.pi/2
+        imu_to_room_z = (wrist / 180 * np.pi + self.config.gripper.frame_room_spin - np.pi/2
+                         - self.marker_yaw())
         return rotate_vector(vel, -imu_to_room_z)
 
     def handle_detections(self, detections, timestamp):
@@ -335,8 +362,28 @@ class ArpeggioGripperClient(ComponentClient):
             extra = self.config.gripper.frame_room_spin - np.pi
             if debug:
                 print(f'gripper spin should be wrist {roomspin} plus extra spin from config {extra}')
-            roomspin = roomspin + extra
+            # the slanted marker's bar turns the whole gripper with it, counterclockwise
+            # against this clockwise bearing
+            roomspin = roomspin + extra - self.marker_yaw()
         return roomspin
+
+    def marker_yaw(self):
+        """How far the gantry marker has turned the gripper from where frame_room_spin was
+        measured, in radians counterclockwise: the position estimator's marker_yaw on the
+        slanted marker, zero on any other, which does not turn.
+
+        It comes from where the gantry is now, so a heading read for an older timestamp
+        takes the present twist. That is a small error: the twist changes slowly across
+        the room."""
+        yaw = getattr(self.pe, 'marker_yaw', None)
+        return yaw if isinstance(yaw, float) else 0.0
+
+    def unrolled_wrist_angle_for_spin(self, spin):
+        """The wrist angle in degrees, 0 to 1080 unclamped, at which get_spin would read `spin`:
+        wrist_angle_for_spin without folding into a single turn, so a spin read off the wrist
+        maps back to the turn it was read in."""
+        spin = spin - (self.config.gripper.frame_room_spin - np.pi) + self.marker_yaw()
+        return float(np.degrees(spin))
 
     def wrist_angle_for_spin(self, spin):
         """The wrist angle in degrees that would leave the camera at this room heading.
@@ -346,7 +393,7 @@ class ArpeggioGripperClient(ComponentClient):
         and picking between them is the caller's business.
         """
         if not self.calibrating_room_spin and self.config.gripper.frame_room_spin is not None:
-            spin = spin - (self.config.gripper.frame_room_spin - np.pi)
+            spin = spin - (self.config.gripper.frame_room_spin - np.pi) + self.marker_yaw()
         return float(np.degrees(spin) % 360.0)
 
     def pole_straighten_direction(self, max_age=1.0):

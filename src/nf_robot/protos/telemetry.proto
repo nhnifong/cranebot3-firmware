@@ -25,6 +25,10 @@ message PositionEstimate {
   // Positive when tension shows more weight than the position predicts (a payload), negative
   // when less (the gripper resting on something). Unset when no tension has been reported.
   optional float vertical_force_anomaly_kg = 7;
+  // Only with the slanted marker: how far its hang bar has turned at this position from the
+  // heading it takes in the middle of the room, in radians counterclockwise seen from above.
+  // The lines turn it, and everything hanging under it with it.
+  optional float marker_yaw = 8;
 }
 
 // Diagnostic information about factors used in estimating the robot's positon

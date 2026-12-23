@@ -183,6 +183,101 @@ def predict_tensions(anchor_points, tensions, position, weight_n=HANGING_WEIGHT_
     return tensions - directions @ imbalance
 
 
+# the least tension the spools hold a line at, robot/spool_dm.py TENSION_FLOOR_N
+SPOOL_TENSION_FLOOR_N = 0.1
+
+
+def least_tensions(directions, weight_n=HANGING_WEIGHT_N, floor_n=SPOOL_TENSION_FLOOR_N):
+    """Line tensions that hold `weight_n` still along the unit `directions` (4, 3), and
+    whether any set of tensions at or above the floor can.
+
+    Four lines against three force equations leave one direction free, which in practice is
+    one diagonal pulling against the other. The lines do not settle that themselves - line
+    stretch and length errors do - so this takes the smallest tensions with every line at or
+    above `floor_n`. On the robot that is what the swing of the slanted marker's hang bar
+    follows; see slant_bar_yaw.
+    """
+    w = np.array([0.0, 0.0, weight_n])
+    N = directions.T
+    base = np.linalg.lstsq(N, w, rcond=None)[0]  # the smallest norm solution
+    null = np.linalg.svd(N)[2][-1]
+    lo, hi = -np.inf, np.inf
+    for b, n in zip(base, null):
+        if abs(n) < 1e-12:
+            if b < floor_n:
+                lo = np.inf
+            continue
+        t = (floor_n - b) / n
+        if n > 0:
+            lo = max(lo, t)
+        else:
+            hi = min(hi, t)
+    feasible = lo <= hi
+    # the smallest norm point is t = 0; move from it only as far as the floor demands
+    t = min(max(0.0, lo), hi) if feasible else 0.0
+    return base + t * null, feasible
+
+
+def slant_bar_yaw(anchor_points, position, bar_radius, start=None, weight_n=HANGING_WEIGHT_N,
+                  floor_n=SPOOL_TENSION_FLOOR_N, tol=1e-7, max_iter=20):
+    """Heading the slanted marker's hang bar turns to with the gantry at `position`.
+
+    Lines 0 and 1 clip to one end of the bar and lines 2 and 3 to the other, each end
+    `bar_radius` from the pole axis. The bar turns freely about the vertical, so it settles
+    where the lines' torque about that axis is zero. With the horizontal forces balanced the
+    pair at one end pulls equal and opposite to the pair at the other, the torque comes to
+    2 r x F01, and the bar lines up with the horizontal pull of lines 0 and 1: stable with the
+    0-1 end pointing along it. Tensions are least_tensions, along the directions to the real
+    attachment points; those move as the bar turns, so this iterates to a fixed point (the bar
+    is small next to the room, so it takes a few steps).
+
+    Altitude barely enters: it scales the tensions far more than it turns their horizontal
+    resultant. Returns (yaw, tensions, feasible): the heading of the 0-1 end in radians
+    counterclockwise from +x, the tensions there, and whether the lines can hold the gantry
+    there at all. See experiments/slant_marker_spin.html for the same model to play with.
+    """
+    position = np.asarray(position, dtype=float)
+    anchor_points = np.asarray(anchor_points, dtype=float)
+    if start is None:
+        # the end of the bar the 0-1 pair holds points roughly at those two line ends
+        toward = anchor_points[:2, :2].mean(axis=0) - anchor_points[2:, :2].mean(axis=0)
+        start = float(np.arctan2(toward[1], toward[0]))
+    yaw = start
+    sign = np.array([1.0, 1.0, -1.0, -1.0])[:, None]
+    for _ in range(max_iter):
+        end = bar_radius * np.array([np.cos(yaw), np.sin(yaw), 0.0])
+        d = anchor_points - (position + sign * end)
+        directions = d / np.linalg.norm(d, axis=1)[:, None]
+        tensions, feasible = least_tensions(directions, weight_n, floor_n)
+        pull = tensions[:2] @ directions[:2]
+        new_yaw = float(np.arctan2(pull[1], pull[0]))
+        step = (new_yaw - yaw + np.pi) % (2 * np.pi) - np.pi
+        yaw = new_yaw
+        if abs(step) < tol:
+            break
+    return yaw, tensions, feasible
+
+
+def slant_bar_nominal_yaw(anchor_points, bar_radius):
+    """slant_bar_yaw over the middle of the work area: the heading the bar is built to hang
+    at, and what slant_bar_twist measures from."""
+    anchor_points = np.asarray(anchor_points, dtype=float)
+    middle = anchor_points.mean(axis=0)
+    middle[2] = anchor_points[:, 2].min() - 1.0
+    return slant_bar_yaw(anchor_points, middle, bar_radius)[0]
+
+
+def slant_bar_twist(anchor_points, position, bar_radius, nominal=None):
+    """How far the hang bar has turned at `position` from its heading in the middle of the
+    work area, in radians counterclockwise, wrapped to (-pi, pi]. Everything under the bar
+    turns with it, the gripper included. Pass `nominal` (slant_bar_nominal_yaw for the same
+    anchor points) to skip working it out again."""
+    if nominal is None:
+        nominal = slant_bar_nominal_yaw(anchor_points, bar_radius)
+    yaw = slant_bar_yaw(anchor_points, position, bar_radius, start=nominal)[0]
+    return float((yaw - nominal + np.pi) % (2 * np.pi) - np.pi)
+
+
 class TensionResidualLogger:
     """Writes predicted and measured line tensions, and their difference, to a CSV.
 

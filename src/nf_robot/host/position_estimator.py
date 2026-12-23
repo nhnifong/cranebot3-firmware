@@ -17,7 +17,8 @@ from scipy.spatial.transform import Rotation
 
 import nf_robot.common.definitions as model_constants
 from nf_robot.common.kalman_filter import KalmanFilter
-from nf_robot.host.tension_height import TensionResidualLogger, SLACK_TENSION_N, vertical_force_anomaly_kg
+from nf_robot.host.tension_height import (TensionResidualLogger, SLACK_TENSION_N, vertical_force_anomaly_kg,
+                                         slant_bar_nominal_yaw, slant_bar_twist)
 from nf_robot.generated.nf import telemetry, common
 from nf_robot.common.util import *
 from nf_robot.common.pose_functions import compose_poses, gripper_imu_inv
@@ -349,6 +350,11 @@ class Positioner2:
             tonp(self.config.anchors[1].indirect_line.eyelet_pos),
         ])
         self.set_anchor_points(anchor_points)
+
+        # see update_marker_yaw
+        self.marker_yaw = None
+        self._marker_yaw_nominal = None
+        self._marker_yaw_nominal_key = None
 
         self.data_ts = time.time()
 
@@ -744,11 +750,32 @@ class Positioner2:
             self.holding = False
             self.finger_pressure_falling.set()
 
+    def update_marker_yaw(self):
+        """Set self.marker_yaw: how far the slanted marker's hang bar, and the gripper under it,
+        has turned at the estimated position from its heading in the middle of the room, in
+        radians counterclockwise (tension_height.slant_bar_twist). None on a marker whose lines
+        meet at a point, which does not turn.
+
+        From the geometry alone rather than the measured tensions, which are too noisy to
+        steer the wrist by and carry whatever preload the spools happen to hold.
+        """
+        bar_radius = self.ob.pole_geometry.bar_radius
+        if bar_radius is None:
+            self.marker_yaw = None
+            return
+        key = (self.anchor_points.tobytes(), bar_radius)
+        if key != self._marker_yaw_nominal_key:
+            self._marker_yaw_nominal = slant_bar_nominal_yaw(self.anchor_points, bar_radius)
+            self._marker_yaw_nominal_key = key
+        self.marker_yaw = slant_bar_twist(self.anchor_points, self.gant_pos, bar_radius,
+                                          self._marker_yaw_nominal)
+
     def send_positions(self):
         # no tension reported yet, or everything slack with the gantry resting on something
         anomaly = None
         if np.any(self.tension):
             anomaly = vertical_force_anomaly_kg(self.anchor_points, self.tension, self.gant_pos)
+        self.update_marker_yaw()
         # send position factors to UI for visualization
         self.ob.send_ui(pos_estimate=telemetry.PositionEstimate(
             data_ts=float(self.data_ts),
@@ -758,6 +785,7 @@ class Positioner2:
             slack=list(map(bool, self.slack_lines)),
             tension=list(self.tension),
             vertical_force_anomaly_kg=anomaly,
+            marker_yaw=self.marker_yaw,
         ))
         spin = 0
         if self.ob.gripper_client is not None:

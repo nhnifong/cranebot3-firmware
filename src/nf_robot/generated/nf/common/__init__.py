@@ -255,6 +255,12 @@ class PoleType(betterproto2.Enum):
     270mm carbon pole, attached to the flat marker
     """
 
+    CARBON270_SLANT = 4
+    """
+    270mm carbon pole, attached to the slanted marker: a two sided card under a hang bar
+    that clips the lines in two pairs, one pair at each end, and turns with the lines
+    """
+
     @classmethod
     def betterproto_value_to_renamed_proto_names(cls) -> dict[int, str]:
         return {
@@ -262,6 +268,7 @@ class PoleType(betterproto2.Enum):
             1: "POLETYPE_ABS500",
             2: "POLETYPE_CARBON400",
             3: "POLETYPE_CARBON270",
+            4: "POLETYPE_CARBON270_SLANT",
         }
 
     @classmethod
@@ -271,6 +278,7 @@ class PoleType(betterproto2.Enum):
             "POLETYPE_ABS500": 1,
             "POLETYPE_CARBON400": 2,
             "POLETYPE_CARBON270": 3,
+            "POLETYPE_CARBON270_SLANT": 4,
         }
 
 

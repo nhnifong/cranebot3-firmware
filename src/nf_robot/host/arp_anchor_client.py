@@ -24,6 +24,14 @@ the indirect line that is eyelet-to-marker-box, so calibration has to locate the
 The direct drive BLDC motors report continuous torque, not the pilot's binary tight/slack.
 """
 
+# Where each gantry tag sits on the marker most likely to carry it, for a sighting of a tag the
+# configured pole's marker does not have. 'gantry' could also be the ABS pole's box marker, but
+# the flat marker is what robots carry now.
+UNCONFIGURED_GANTRY_TAG_INV = {
+    'gantry': invert_pose(model_constants.gantry_flat_april),
+    'slanted_marker': invert_pose(model_constants.slant_marker_april),
+}
+
 class ArpeggioAnchorClient(ComponentClient):
     def __init__(self, address, port, anchor_num, datastore, ob, pool, stat, telemetry_env):
         super().__init__(address, port, datastore, ob, pool, stat, telemetry_env)
@@ -43,6 +51,7 @@ class ArpeggioAnchorClient(ComponentClient):
         # rather than only while save_raw is on, for park to servo on one camera's view
         self.recent_raw_gant_poses = deque(maxlen=24)
         self.gantry_pos_sightings = deque(maxlen=100)
+        self.gantry_tags_seen = {}  # gantry tag name -> capture time of its latest sighting
         self.gantry_pos_sightings_lock = threading.RLock()
         # per spool, what the observer's monitor_spools has not taken yet: the line records,
         # and the onboard SPOOL_DIAG rows when the anchor is sending them
@@ -91,6 +100,17 @@ class ArpeggioAnchorClient(ComponentClient):
         self.datastore.anchor_line_record[line_number].insertList(np.array(data))
         self.datastore.anchor_line_record_event.set()
 
+    def _gantry_marker_inv(self, tag):
+        """Inverse of the pose of the gantry tag `tag` in the gantry frame.
+
+        The configured pole decides it. A tag the configured marker does not carry means the
+        marker was swapped since, and until calibration records the new one this is the best
+        guess at where that tag sits.
+        """
+        if tag == self.ob.pole_geometry.gantry_tag:
+            return self.ob.gantry_april_inv
+        return UNCONFIGURED_GANTRY_TAG_INV[tag]
+
     def handle_detections(self, detections, timestamp):
         """File one frame's apriltag detections, called back from the detector pool.
 
@@ -109,11 +129,14 @@ class ArpeggioAnchorClient(ComponentClient):
                 # kept raw, for calibration to analyze later
                 self.origin_poses[detection['n']].append(detection['p'])
 
-            if name == 'gantry':
+            if name in GANTRY_MARKERS:
+                # capture time of the latest sighting of each gantry tag, so calibration can
+                # tell which marker this robot is wearing
+                self.gantry_tags_seen[name] = timestamp
                 pose = np.array(compose_poses([
                     self.camera_pose, # config dependent
                     detection['p'], # the pose obtained just now
-                    self.ob.gantry_april_inv, # which marker the gantry has, per pole type
+                    self._gantry_marker_inv(name), # which marker the gantry has, per pole type
                 ]))
                 # from the tag to the gantry origin, the cross where the lines meet. Everything
                 # downstream of the datastore treats this as the cross, not the tag.
