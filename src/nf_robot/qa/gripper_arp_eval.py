@@ -13,6 +13,7 @@ from nf_robot.robot.simple_st3215 import SimpleSTS3215
 from nf_robot.robot.gripper_i2c import VL53L1X_ADDR, ADS1015_ADDR, IMU_ADDRS, find_imu
 from nf_robot.robot.gripper_arp_server import make_imu
 from nf_robot.qa.camera_test import run_camera_test
+from nf_robot.qa.motor_power import check_motor_voltage
 from nf_robot.qa.set_hostname import set_component_hostname
 
 FINGER_MOTOR_ID = 1
@@ -123,6 +124,9 @@ def main():
     # If we see ANY more than 1 motor, we abort to prevent ID collisions.
     print("Scanning for connected motors...")
     servos = sts.scan(8)
+    if servos:
+        # both motors share one supply, so either can report it
+        check_motor_voltage(sts, servos[0])
 
     if len(servos) == 2 and (1 in servos and 2 in servos):
         # spin the wrist motor a small amount

@@ -23,6 +23,7 @@ import subprocess
 import time
 from datetime import datetime
 
+from nf_robot.qa.motor_power import check_motor_voltage
 from nf_robot.robot.gripper_arp_server import FINGER, FINGER_TRAVEL_STEPS
 from nf_robot.robot.simple_st3215 import SimpleSTS3215
 
@@ -332,6 +333,7 @@ def main():
 
     sts = SimpleSTS3215()
     setup_motor_id(sts)
+    check_motor_voltage(sts, FINGER)
 
     model = read_word(sts, REG_MODEL)
     name = MOTOR_MODELS.get(model, f'model{model}')
